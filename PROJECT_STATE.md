@@ -1,7 +1,7 @@
 # PROJECT_STATE — Nexus AI Office
 
 **Owner:** Founder & Chairman (human). **CEO agent:** Atlas.
-**Last updated:** 2026-12-01 (Phase 2 Step 16 — final local verification; paid re-review withheld pending workspace-write)
+**Last updated:** 2026-12-01 (Phase 2 Step 17A — sandbox verification attempted; session is danger-full-access, workspace-write still outstanding)
 **DeepSeek docs read:** 2026-12-01 — <https://api-docs.deepseek.com>
 Pages: Models & Pricing · Rate Limit & Isolation · Token & Token Usage · JSON Output · Tool Calls · Thinking Mode · Context Caching.
 
@@ -227,12 +227,19 @@ Pages: Models & Pricing · Rate Limit & Isolation · Token & Token Usage · JSON
        (This boots a DSH agent; it is a model-backed run, not part of the project API budget.)
     3. If it fails, copy the exact `[sandbox: file access denied]` path back.
   - **Spend:** **BND 0** additional. Cumulative unchanged at **57 requests, BND 0.0495789413**; remaining testing cap **BND 0.0504210587**.
-  - **Repo:** commit `5f2a2c6` plus `48a150f` remain **local only** (two ahead); `origin/main` is `7f6995b`.
+  - **Repo:** commits `48a150f`, `5f2a2c6`, `92ece22` remain **local only** (three ahead); `origin/main` is `7f6995b`.
   - **Outstanding mandatory items:** (1) genuine `workspace-write` run; (2) one live Atlas review of the upgraded files that returns `pass` (the current files have not been reviewed since the formatting upgrade; the last verdict was `fail` on the pre-upgrade formatting).
+- **Step 17A — attempted sandbox verification; workspace-write NOT achieved (no code change, no paid call).**
+  - **Actual session mode:** `danger-full-access` (runtime context; approval prompts disabled). This is not a workspace-write session.
+  - **Sandbox probe (2026-12-01T22:16:30+08:00):** a write **outside** the workspace to `C:\Users\User\dsh-sandbox-probe-0b368359c1d2437e94251ecbb4b83e64.txt` **succeeded**, proving there is no workspace confinement. The probe file was removed immediately. Under genuine workspace-write the expected result would have been `[sandbox: file access denied under workspace-write mode]`.
+  - **Pytest (same command requested):** **`186 passed`**, 1 warning, **18.76 s**, exit 0, **BND 0.00**. This is a valid functional result but **not** sandbox evidence, because the probe proved full access.
+  - **Conclusion:** Step 17A verification **failed / remains outstanding**. The test run must be repeated in a new session started with the workspace-write preset (exact procedure in Step 16 / the Step 17A guidance). The paid Atlas re-review remains blocked.
+  - **Spend:** **BND 0** additional; cumulative unchanged at **57 requests, BND 0.0495789413**. **No escalation was requested; no sandbox mode was changed by this session.**
+  - **Repo:** three commits are local only (`48a150f`, `5f2a2c6`, `92ece22`); `origin/main` remains `7f6995b`. No push.
 
 ## In progress
 
-- Nothing mid-change. Phase 2 acceptance is **not approved**: local deliverables and 186 tests pass, but `workspace-write` is unverified and the upgraded files have not received a live Atlas verdict. The authorised re-review was deliberately withheld pending the sandbox verification, so no additional spend occurred.
+- Nothing mid-change. Phase 2 acceptance is **not approved**: local deliverables and 186 tests pass, but the session used for the latest run was `danger-full-access` (probe write outside the workspace succeeded), so `workspace-write` remains unverified; the upgraded files also still need a live Atlas `pass`. No additional spend occurred.
 
 ## Next — after the Founder's Phase 2 decision
 
@@ -435,6 +442,7 @@ a second server exits with a clear error.
 - Step 14: **4 calls, 5,125 in, 2,788 out, 79 reasoning — BND 0.0030793739**.
 - **Step 15: 1 review call, 3,283 in (384 hit / 2,899 miss), 676 out, 0 reasoning — BND 0.0010865797.**
 - **Step 16: 0 paid calls — BND 0.0000000000 (re-review withheld pending workspace-write verification).**
+- **Step 17A: 0 paid calls — BND 0.0000000000 (sandbox probe and full-access pytest only; workspace-write not achieved).**
 
 Test ledgers total **BND 0.0488315562**; production ledger **BND 0.0007473851** (4 rows, unchanged). Reasoning is inside completion and never double-billed. The cumulative testing guard reports **BND 0.0504210587** left of its 0.10 cap.
 
@@ -501,9 +509,9 @@ Test ledgers total **BND 0.0488315562**; production ledger **BND 0.0007473851** 
 | One live orchestration test succeeds | ❌ | no live deliverable set has yet received an Atlas `pass` |
 | Actual token usage and cost are recorded | ✅ | ledgers for Steps 9–15; repair-aware and failed-call accounting tested |
 | Security limitations are disclosed | ✅ | Known issues / risks |
-| `workspace-write` sandbox verification | ⚠️ not run | session policy was `danger-full-access`; exact steps documented for the Founder |
+| `workspace-write` sandbox verification | ❌ attempted, not achieved | Step 17A probe write outside the workspace **succeeded** in a `danger-full-access` session; pytest 186 passed but is not sandbox evidence |
 
-**Phase 2 acceptance status: INCOMPLETE — not approved.** Local engineering is green: canonical artifacts, structured JSON with deterministic Markdown/matrix generation, a consistency gate before paid review, 186 mocked tests, and upgraded files that pass local validation (16/16 coverage, 17 test cases). Two mandatory gates remain: (1) genuine `workspace-write` verification — impossible from this session, and the authorised BND 0.005 re-review was therefore **withheld**, so Step 16 spent BND 0; (2) the upgraded files have never had a live Atlas verdict (the last verdict is `fail` on the pre-upgrade formatting). No forced verdict or automatic retry was made.
+**Phase 2 acceptance status: INCOMPLETE — not approved.** Local engineering is green: canonical artifacts, structured JSON with deterministic Markdown/matrix generation, a consistency gate before paid review, 186 mocked tests, and upgraded files that pass local validation (16/16 coverage, 17 test cases). Two mandatory gates remain: (1) genuine `workspace-write` verification — Step 17A proved the session is still `danger-full-access` (an outside-workspace write succeeded), so the authorised BND 0.005 re-review stays **withheld**; (2) the upgraded files have never had a live Atlas verdict (the last verdict is `fail` on the pre-upgrade formatting). No forced verdict, automatic retry or escalation was made.
 
 ### Limitations before vs. after Phase 2 approval
 
