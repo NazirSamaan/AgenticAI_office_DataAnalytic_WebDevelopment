@@ -181,6 +181,18 @@ class ScheduleConfig(BaseModel):
 
 
 # --------------------------------------------------------------------------- #
+# Orchestrator
+# --------------------------------------------------------------------------- #
+class OrchestratorSettings(BaseModel):
+    max_concurrent_tasks: int = Field(default=2, ge=1, le=8)
+    default_max_attempts: int = Field(default=2, ge=1, le=10)
+    max_attempts_cap: int = Field(default=5, ge=1, le=10)
+    task_timeout_seconds: float = Field(default=180.0, gt=0)
+    max_tasks_per_run: int = Field(default=20, ge=1, le=200)
+    default_assignee: str = "atlas"
+
+
+# --------------------------------------------------------------------------- #
 # Loaders
 # --------------------------------------------------------------------------- #
 @lru_cache(maxsize=1)
@@ -227,3 +239,11 @@ def load_budget(hard_cap_bnd: float | None = None) -> BudgetConfig:
 @lru_cache(maxsize=1)
 def load_schedule() -> ScheduleConfig:
     return ScheduleConfig.model_validate(_load_yaml("schedule.yaml"))
+
+
+@lru_cache(maxsize=1)
+def load_orchestrator() -> OrchestratorSettings:
+    section = _load_yaml("orchestrator.yaml").get("orchestrator")
+    if not isinstance(section, dict):
+        raise ConfigError("config/orchestrator.yaml must contain an 'orchestrator:' mapping")
+    return OrchestratorSettings.model_validate(section)

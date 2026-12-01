@@ -25,7 +25,7 @@ from app import __version__
 from app.agents.atlas import AtlasService
 from app.agents.profile import AgentProfile
 from app.budget.ledger import BudgetEngine
-from app.config import REPO_ROOT, load_budget, load_models, load_schedule
+from app.config import REPO_ROOT, load_budget, load_models, load_orchestrator, load_schedule
 from app.control import ControlPlane
 from app.db.audit import AuditLog
 from app.db.conversations import ConversationStore
@@ -33,6 +33,10 @@ from app.db.migrate import apply_migrations
 from app.errors import ConversationNotFound, NexusError
 from app.llm.client import LLMService
 from app.llm.router import ModelRouter
+from app.orchestrator.engine import Orchestrator
+from app.orchestrator.registry import AgentRegistry
+from app.orchestrator.tasks import STATUSES as TASK_STATUSES
+from app.orchestrator.tasks import TaskStore
 from app.settings import Settings, get_settings
 
 logger = logging.getLogger("nexus")
@@ -63,6 +67,23 @@ class ControlRequest(BaseModel):
     actor: str = Field(default="founder", min_length=1, max_length=64)
 
 
+class TaskCreateRequest(BaseModel):
+    subject: str = Field(min_length=1, max_length=300)
+    description: str = Field(default="", max_length=8000)
+    assignee: str | None = Field(default=None, max_length=64)
+    dependencies: list[str] = Field(default_factory=list, max_length=50)
+    priority: Literal["low", "normal", "high"] = "normal"
+    complexity: Literal["routine", "standard", "hard"] = "standard"
+    kind: str = Field(default="work", max_length=64)
+    critical: bool = False
+    max_attempts: int | None = Field(default=None, ge=1, le=10)
+    created_by: str = Field(default="founder", min_length=1, max_length=64)
+
+
+class OrchestratorRunRequest(BaseModel):
+    max_tasks: int | None = Field(default=None, ge=1, le=200)
+
+
 def configure_logging(level: str) -> None:
     logging.basicConfig(
         level=getattr(logging, level.upper(), logging.INFO),
@@ -83,6 +104,7 @@ def create_app(
         models_cfg = load_models()
         budget_cfg = load_budget(settings.nexus_hard_cap_bnd)
         schedule_cfg = load_schedule()
+        orchestrator_cfg = load_orchestrator()
 
         applied = apply_migrations(settings.db_path)
         if applied:
@@ -95,6 +117,8 @@ def create_app(
         router = ModelRouter(models_cfg, budget_cfg, budget)
         audit = AuditLog(settings.db_path)
         controls = ControlPlane(settings.db_path, audit)
+        registry = AgentRegistry()
+        tasks = TaskStore(settings.db_path)
 
         llm = (
             LLMService(
@@ -126,6 +150,18 @@ def create_app(
                 "DEEPSEEK_API_KEY is not set; the UI can start but paid calls will fail."
             )
 
+        # Executors are built once at startup. A newly added agent directory
+        # needs a restart; that is deliberate — no hot path re-reads config.
+        runners = registry.build_runners(llm=llm, router=router) if llm is not None else {}
+        orchestrator = Orchestrator(
+            store=tasks,
+            runners=runners,
+            controls=controls,
+            cfg=orchestrator_cfg,
+            audit=audit,
+            allow_paid_calls=not settings.nexus_disable_paid_calls,
+        )
+
         app.state.settings = settings
         app.state.models = models_cfg
         app.state.budget_cfg = budget_cfg
@@ -138,8 +174,17 @@ def create_app(
         app.state.controls = controls
         app.state.llm = llm
         app.state.atlas = atlas
+        app.state.registry = registry
+        app.state.tasks = tasks
+        app.state.orchestrator = orchestrator
+        app.state.orchestrator_cfg = orchestrator_cfg
 
-        logger.info("Nexus AI Office %s ready. Data dir: %s", __version__, settings.nexus_data_dir)
+        logger.info(
+            "Nexus AI Office %s ready. Data dir: %s. Task executors: %s",
+            __version__,
+            settings.nexus_data_dir,
+            ", ".join(orchestrator.agents) or "none",
+        )
         try:
             yield
         finally:
@@ -276,6 +321,113 @@ def create_app(
     async def audit_verify(request: Request) -> dict:
         log: AuditLog = request.app.state.audit
         return log.verify()
+
+    # ------------------------------------------------------------------ #
+    # task queue / orchestration engine (Phase 2)
+    # ------------------------------------------------------------------ #
+    def orchestrator_of(request: Request) -> Orchestrator:
+        return request.app.state.orchestrator
+
+    @app.post("/api/tasks")
+    async def create_task(request: Request, body: TaskCreateRequest) -> dict:
+        cfg = request.app.state.orchestrator_cfg
+        registry: AgentRegistry = request.app.state.registry
+        assignee = body.assignee or cfg.default_assignee
+        if assignee not in registry.enabled():
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"Unknown or disabled agent: {assignee}. "
+                    f"Enabled: {', '.join(registry.enabled()) or 'none'}"
+                ),
+            )
+        # A caller may lower the retry budget but never exceed the configured cap.
+        requested = body.max_attempts or cfg.default_max_attempts
+        task = request.app.state.tasks.create(
+            subject=body.subject,
+            description=body.description,
+            assignee=assignee,
+            dependencies=body.dependencies,
+            priority=body.priority,
+            complexity=body.complexity,
+            kind=body.kind,
+            critical=body.critical,
+            max_attempts=min(requested, cfg.max_attempts_cap),
+            created_by=body.created_by,
+        )
+        request.app.state.audit.record(
+            actor=body.created_by,
+            action="task.create",
+            target=task["id"],
+            outcome="ok",
+            detail=task["subject"][:200],
+            metadata={
+                "assignee": assignee,
+                "priority": body.priority,
+                "complexity": body.complexity,
+                "dependencies": body.dependencies,
+                "critical": body.critical,
+            },
+        )
+        return task
+
+    @app.get("/api/tasks")
+    async def list_tasks(
+        request: Request,
+        status: str | None = None,
+        assignee: str | None = None,
+        limit: int = 50,
+    ) -> dict:
+        if status is not None and status not in TASK_STATUSES:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Unknown status '{status}'. Known: {', '.join(TASK_STATUSES)}",
+            )
+        store: TaskStore = request.app.state.tasks
+        return {
+            "tasks": store.list(status=status, assignee=assignee, limit=limit),
+            "counts": store.counts(),
+        }
+
+    @app.get("/api/tasks/{task_id}")
+    async def get_task(request: Request, task_id: str) -> dict:
+        store: TaskStore = request.app.state.tasks
+        task = store.get(task_id)
+        if task is None:
+            raise HTTPException(status_code=404, detail="Unknown task")
+        return task
+
+    @app.post("/api/tasks/{task_id}/cancel")
+    async def cancel_task(request: Request, task_id: str, body: ControlRequest) -> dict:
+        store: TaskStore = request.app.state.tasks
+        if store.get(task_id) is None:
+            raise HTTPException(status_code=404, detail="Unknown task")
+        cancelled = store.cancel(task_id, reason=body.reason)
+        request.app.state.audit.record(
+            actor=body.actor,
+            action="task.cancel",
+            target=task_id,
+            outcome="ok",
+            detail=body.reason,
+            metadata={"cancelled": cancelled},
+        )
+        return {"cancelled": cancelled, "task": store.get(task_id)}
+
+    @app.post("/api/orchestrator/run")
+    async def orchestrator_run(request: Request, body: OrchestratorRunRequest) -> dict:
+        engine = orchestrator_of(request)
+        return await engine.drain(max_tasks=body.max_tasks)
+
+    @app.get("/api/orchestrator/status")
+    async def orchestrator_status(request: Request) -> dict:
+        engine = orchestrator_of(request)
+        registry: AgentRegistry = request.app.state.registry
+        status = engine.status()
+        status["known_agents"] = [
+            {"name": name, "enabled": name in engine.agents}
+            for name in registry.names()
+        ]
+        return status
 
     # ------------------------------------------------------------------ #
     # Atlas

@@ -102,6 +102,30 @@ class MaxStepsExceeded(LLMError):
 
 
 # --------------------------------------------------------------------------- #
+# Orchestration / task queue
+# --------------------------------------------------------------------------- #
+class TaskNotFound(NexusError):
+    """No task with that id."""
+
+
+class TaskValidationError(NexusError):
+    """A task was described in a way the engine cannot accept (bad dependency,
+    unknown priority, attempts above the cap)."""
+
+
+class TaskStateError(NexusError):
+    """The requested transition is not legal for the task's current status."""
+
+
+class OrchestratorBusy(NexusError):
+    """A scheduler run is already draining the queue in this process."""
+
+
+class NoRunnerAvailable(NexusError):
+    """No agent executor is configured, so nothing can be dispatched."""
+
+
+# --------------------------------------------------------------------------- #
 # Budget
 # --------------------------------------------------------------------------- #
 class BudgetExceededError(NexusError):

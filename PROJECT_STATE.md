@@ -1,7 +1,7 @@
 # PROJECT_STATE — Nexus AI Office
 
 **Owner:** Founder & Chairman (human). **CEO agent:** Atlas.
-**Last updated:** 2026-12-01 (Phase 1 gate confirmed, Step 7)
+**Last updated:** 2026-12-01 (Phase 2 Step 1 — orchestration engine)
 **DeepSeek docs read:** 2026-12-01 — <https://api-docs.deepseek.com>
 Pages: Models & Pricing · Rate Limit & Isolation · Token & Token Usage · JSON Output · Tool Calls · Thinking Mode · Context Caching.
 
@@ -78,16 +78,26 @@ Pages: Models & Pricing · Rate Limit & Isolation · Token & Token Usage · JSON
   - `a205223` pushed to `main` after a repeat secret scan: 71 blobs, zero credential shapes, no `.env`/database/key files. Remote and local both `a205223`.
   - Closed the one requirement that had no proof: `test_at_most_two_paid_requests_run_at_once` fires six mocked calls and asserts the peak in-flight count is exactly 2. Suite is now **93 passed**.
   - No Phase 2 work was started. Atlas remains the only agent.
+- **Step 8 — Phase 2 Step 1: orchestration engine (queue + bounded dispatcher).**
+  - **Config, not code:** `config/orchestrator.yaml` holds `max_concurrent_tasks: 2`, `default_max_attempts: 2`, `max_attempts_cap: 5`, `task_timeout_seconds: 180`, `max_tasks_per_run: 20`, `default_assignee: atlas`. Loaded and validated by `OrchestratorSettings` in `app/config.py`; nothing is hardcoded in the engine.
+  - **Migration `004_tasks.sql`:** `tasks` (queued / running / completed / failed / cancelled, CHECK-constrained, priority, complexity, attempts, per-task cost and token totals, error, output) and `task_dependencies` (FK pair, no self-dependency). Applied additively to a **copy of the populated live database**: 4 ledger rows, 11 message rows and 3 audit rows preserved; only `004_tasks` applied; `PRAGMA integrity_check = ok` (`scripts/check_upgrade.py`).
+  - **`app/orchestrator/tasks.py` — durable queue.** Create/get/list/counts; `claim()` takes the highest-priority task that is `queued` **and** whose dependencies are all `completed`, inside one `BEGIN IMMEDIATE` transaction; `complete()`, `fail()` (retry until `max_attempts`, then terminal, `terminal=True` for unfixable faults), `requeue()` (refund an attempt), `cancel()` (cascades to queued dependents), `cancel_dependents()` after a terminal failure.
+  - **`app/orchestrator/engine.py` — bounded drain.** Pre-flight refuses before claiming anything when paid calls are disabled, the emergency stop is engaged, or no executor exists. Then it runs at most `max_concurrent_tasks` tasks, refills a slot as soon as one settles, stops at `max_tasks_per_run`, and uses `asyncio.wait_for` per task. One drain at a time per process (`OrchestratorBusy`). A paused agent is skipped for that run, its attempt refunded, and the other agents keep working. Budget/control refusals requeue instead of failing, so pressing stop cannot burn retry budget.
+  - **`app/orchestrator/runner.py` + `registry.py`:** `AgentTaskRunner` turns one task into one `LLMService.complete()` call through the existing router (so model choice, cost reservation, control-plane enforcement and the ledger are the same Phase-1 paths). `AgentRegistry` discovers `agents/*` and builds executors only for agents with `enabled: true`; adding a specialist later is a directory, not a code change.
+  - **API:** `POST /api/tasks`, `GET /api/tasks`, `GET /api/tasks/{id}`, `POST /api/tasks/{id}/cancel` (reason required), `POST /api/orchestrator/run`, `GET /api/orchestrator/status`. Creation validates the assignee against enabled agents, caps `max_attempts`, and is audited (`task.create`). Every engine transition is audited: `task.completed`, `task.retried`, `task.failed`, `task.refused`, `task.cancelled`, `orchestrator.refused`, `orchestrator.run`.
+  - **Verification:** `120 passed` (`pytest backend`, exit 0) — 27 new tests covering dependency gating, priority order, bounded retries, cascade cancel, concurrency ceiling (peak exactly 2), timeouts, stop/pause/kill-switch refusals, budget requeue, missing executor, `OrchestratorBusy`, audit chain, and the HTTP surface. Smoke test on `:8031` with a throwaway database and `NEXUS_DISABLE_PAID_CALLS=1`: created a task and a dependent task (`ready=false` until the first completes), run refused without spending, chain valid, cancel cascaded. No live paid task was executed — see below.
 
 ## In progress
 
-- Nothing mid-change. Phase 1 is complete and the gate is confirmed. Phase 2 has **not** started and will not until the Founder says so.
+- Nothing mid-change. Phase 2 Step 1 is complete and verified as far as mock + refusal paths go. Its paid path has **not** been run live yet.
 
-## Next — after the Founder's explicit go-ahead
+## Next — Phase 2, in order
 
-1. **Phase 2 is blocked on an instruction.** No additional agent is enabled.
-2. Then: specialist agents behind the same control plane, a task queue, and a jailed subprocess sandbox for code execution.
-3. Optional hardening: publish the audit head hash (external anchor), populate 2026 Chinese holidays, restore conversation history in the UI.
+1. **Specialist agents** behind the same control plane and queue (e.g. analyst, builder, reviewer) — each is an `agents/<name>/` directory with `enabled: true`; the registry picks it up on restart.
+2. **Live, tiny engine run:** one routine Flash task through `/api/orchestrator/run` under a tightened `NEXUS_HARD_CAP_BND` (needs the Founder's go-ahead; nothing was spent in Step 8).
+3. **Jailed subprocess sandbox** for code execution: CPU / memory / wall-clock limits, no network (no Docker on this machine).
+4. Then the task board UI (queue + per-task status/output) on top of the existing endpoints.
+5. Optional hardening carried over: publish the audit head hash, populate 2026 Chinese holidays, restore conversation history in the UI.
 
 ## Known issues / risks
 
@@ -102,6 +112,12 @@ Pages: Models & Pricing · Rate Limit & Isolation · Token & Token Usage · JSON
 - **Audit chain limit, stated plainly:** `verify()` catches deletions and naive edits. Someone who drops the triggers *and* recomputes every hash leaves a self-consistent chain, and Phase 1 has no external anchor to catch that. A published head hash or an off-box copy would close it.
 - **Pre-existing rows in the live database:** four old user rows (ids 1, 3, 4, 5) predate the pre-flight fix. Only ids 3–5 are orphans — id 1 has an assistant reply. An earlier note called all four orphans; that was wrong by one. All four were left untouched, because rewriting history is what the audit log exists to prevent.
 - **Emergency stop is fail-safe but not fail-open-proof:** it is stored in the database, so it survives restarts. Clearing it requires a stated reason from an operator, which is audited.
+- **The orchestration engine's paid path is not live-tested.** Mocked executors and every refusal path are covered; a real Flash task through `/api/orchestrator/run` has not run yet. Nothing was spent in Step 8.
+- **`POST /api/orchestrator/run` is synchronous.** A drain of many tasks (each up to 180 s) holds one HTTP request open. Fine for a handful of tasks; a job runner is the next step if queues get long.
+- **Task executors are built at startup.** A newly added `agents/<name>/` directory needs a server restart; that is deliberate (no config re-read on the hot path).
+- **The drain lock is per process,** like the 2-request ceiling. One uvicorn worker is assumed; multi-worker needs a shared queue lock.
+- **Task cost can understate a failed attempt.** A paid call that fails after being charged (e.g. structured-output validation) lands in `cost_ledger` but not on the task row. The ledger remains the money truth; the task field is informational.
+- **Engine runs only when asked.** There is no background scheduler: a task stays `queued` until `/api/orchestrator/run` is called. That is intentional while budget discipline is the priority.
 
 ## Exact run commands
 
@@ -139,7 +155,33 @@ Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8000/api/system/resume `
 # audit trail
 Invoke-RestMethod http://127.0.0.1:8000/api/audit?limit=20
 Invoke-RestMethod http://127.0.0.1:8000/api/audit/verify
+
+# ---- Phase 2: task queue / orchestration engine ----
+# create a task (assignee defaults to orchestrator.yaml default_assignee)
+$t = Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8000/api/tasks `
+  -ContentType application/json -Body '{"subject":"Draft the Q4 summary","priority":"high"}'
+# create a task that only becomes ready after $t completes
+Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8000/api/tasks `
+  -ContentType application/json `
+  -Body ('{"subject":"Review the draft","dependencies":["' + $t.id + '"]}')
+# inspect the queue
+Invoke-RestMethod http://127.0.0.1:8000/api/tasks
+Invoke-RestMethod http://127.0.0.1:8000/api/orchestrator/status
+# dispatch ready work (paid; refuses cleanly if stopped / disabled / over budget)
+Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8000/api/orchestrator/run `
+  -ContentType application/json -Body '{}'
+# cancel a task and its queued dependents
+Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:8000/api/tasks/$($t.id)/cancel" `
+  -ContentType application/json -Body '{"reason":"no longer needed"}'
+
+# migration check for a populated database (copies, then applies pending only)
+.\.venv\Scripts\python.exe scripts\check_upgrade.py `
+  "$env:LOCALAPPDATA\NexusAI\nexus.db" "$env:TEMP\nexus-upgrade-copy.db"
 ```
+
+> If `pytest` cannot create its temp directories (seen only under a restricted
+> Windows file sandbox, which denies `mkdir(mode=0o700)`), run the suite outside
+> that sandbox. The suite itself needs no special access.
 
 ## Cost spent so far
 
@@ -148,7 +190,7 @@ Invoke-RestMethod http://127.0.0.1:8000/api/audit/verify
 - Phase 1: 446 in / 92 out, peak rate — **BND 0.0003152837**.
 - Step 6: 2,071 in / 385 out over three turns, off-peak — **BND 0.0004321014**.
 
-Reasoning tokens: 0 in all four requests, so nothing to double-bill. Every other test mocks the HTTP layer; documentation pages were fetched free.
+Reasoning tokens: 0 in all four requests, so nothing to double-bill. Every other test mocks the HTTP layer; documentation pages were fetched free. **Step 8 added no paid calls:** the orchestration engine was verified with mocked executors, a refusal-only smoke test, and a throwaway database.
 
 ## Phase 1 gate status
 
@@ -169,6 +211,18 @@ Reasoning tokens: 0 in all four requests, so nothing to double-bill. Every other
 | Repo stays public with no privacy change | ✅ | public `AgenticAI_office_DataAnalytic_WebDevelopment`; remote `main` = `a205223` |
 | Tests use mocked HTTP; live calls only when sanctioned | ✅ | 93 tests, all `MockTransport`; live runs were explicitly approved |
 | PROJECT_STATE.md kept current | ✅ | this file, updated at every step |
+
+## Phase 2 progress
+
+| Step | Status | Evidence |
+|---|---|---|
+| 1. Durable task queue with dependency gating | ✅ | `004_tasks.sql`, `app/orchestrator/tasks.py`; claim is one `BEGIN IMMEDIATE`; tests cover gating, priority, retries, cascade cancel |
+| 2. Bounded orchestration engine | ✅ | `app/orchestrator/engine.py`; concurrency ceiling, per-task timeout, `max_tasks_per_run`, one drain at a time, audited transitions |
+| 3. Agent registry + task executor | ✅ | `app/orchestrator/registry.py`, `runner.py`; only `enabled: true` agents get work; Atlas is the only executor |
+| 4. HTTP control surface | ✅ | `/api/tasks` (+ cancel), `/api/orchestrator/run`, `/api/orchestrator/status`; assignee/attempt validation |
+| 5. Live paid task through the engine | ⏳ | not run — needs the Founder's go-ahead; no Phase 2 spend yet |
+| 6. Task board UI | ⏳ | endpoints exist; no screen yet |
+| 7. Jailed subprocess sandbox | ⏳ | next after specialist agents |
 
 ## Missing or deferred (not part of the Phase 1 gate)
 

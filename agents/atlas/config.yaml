@@ -2,6 +2,9 @@
 agent: atlas
 role: CEO
 reports_to: founder
+# Phase 2: Atlas may receive queued tasks from the orchestration engine.
+# Set to false to stop dispatching work without pausing or deleting anything.
+enabled: true
 
 # Model policy. The router in app/llm/router.py enforces this; it is not a prompt.
 default_model: deepseek-flash
