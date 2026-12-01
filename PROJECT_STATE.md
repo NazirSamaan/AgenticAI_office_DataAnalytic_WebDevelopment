@@ -1,7 +1,7 @@
 # PROJECT_STATE — Nexus AI Office
 
 **Owner:** Founder & Chairman (human). **CEO agent:** Atlas.
-**Last updated:** 2026-12-01 (Phase 2 Step 15 — structured artifacts, deterministic repair, one live review; acceptance not approved)
+**Last updated:** 2026-12-01 (Phase 2 Step 16 — final local verification; paid re-review withheld pending workspace-write)
 **DeepSeek docs read:** 2026-12-01 — <https://api-docs.deepseek.com>
 Pages: Models & Pricing · Rate Limit & Isolation · Token & Token Usage · JSON Output · Tool Calls · Thinking Mode · Context Caching.
 
@@ -212,15 +212,32 @@ Pages: Models & Pricing · Rate Limit & Isolation · Token & Token Usage · JSON
     - **Spend:** 1 paid review call, prompt **3 283**, completion **676**, reasoning **0**, **BND 0.0010865797**; DB total 0.004166; **0 open reservations**; audit chain valid (9 rows).
   - **Cumulative known API spend: 57 requests, BND 0.0495789413** (production 0.0007473851 + test ledgers 0.0488315562). Remaining testing cap: **BND 0.0504210587**.
   - **Sandbox:** not executable from this session; exact steps remain below. No sandbox claim is made.
+- **Step 16 — final local verification; paid review withheld pending workspace-write.**
+  - **Local verification of the upgraded files (no paid call).**
+    - Hashes confirmed: requirements `9B28C8592E4091CB16C4501532FF25C7E7CAA52617990BC5314CF43EFC5ABA1B`, checklist `7A7FEA0AFDBD32798DA7ECC03AA7842FB30CEBD870D5C266AB07F8387677FB19`, matrix `8D43EA2A2A094ED19D49AE01F72D986618BB71CEC39C839D41FF114E0285ACC4`.
+    - `validate_artifacts`: **valid**, no issues, **16/16 coverage**, 16 requirements (`FR-01…FR-12`, `NFR-01…NFR-04`), **17 test cases** (`TC-01…TC-17`), 17 checklist rows, 16 matrix rows, no missing/unknown references.
+    - `check_deliverables.py --expected 3`: OK; all files non-trivial and every checklist reference defined.
+    - `load_deliverables` with the three task IDs: no issues (task-id metadata intact).
+    - **`186 passed`** (`pytest backend`, exit 0, 18.23 s), all mocked, **BND 0.00**.
+  - **Workspace-write could not be enabled from this session.** The session’s policy is `danger-full-access` and approval prompts are disabled; there is no tool to switch to a narrower mode, and I did not bypass it. Per the step’s own instruction (“Do not perform the paid review until this verification is resolved”), **the authorised BND 0.005 re-review was not performed**: no paid request was made in Step 16.
+  - **Exact steps to verify workspace-write (Founder):**
+    1. Web GUI: start/open a session and select the **workspace-write** permission preset (Session settings → permission/sandbox mode), then ask the agent to run `.\\.venv\\Scripts\\python.exe -m pytest backend`; expect `186 passed` and writes only under `.pytest_tmp/` and `data/`.
+    2. CLI (agent executes under the restricted preset):  
+       `& "C:\\Users\\User\\AppData\\Local\\Programs\\DeepSeek Harness\\resources\\runtime\\cli\\bin\\dsh.cmd" --profile headless --permission-mode workspace-write --approval-policy never "In C:\\Users\\User\\OneDrive\\Desktop\\Documents\\Default Project run .\\.venv\\Scripts\\python.exe -m pytest backend and report the exact output."`  
+       (This boots a DSH agent; it is a model-backed run, not part of the project API budget.)
+    3. If it fails, copy the exact `[sandbox: file access denied]` path back.
+  - **Spend:** **BND 0** additional. Cumulative unchanged at **57 requests, BND 0.0495789413**; remaining testing cap **BND 0.0504210587**.
+  - **Repo:** commit `5f2a2c6` plus `48a150f` remain **local only** (two ahead); `origin/main` is `7f6995b`.
+  - **Outstanding mandatory items:** (1) genuine `workspace-write` run; (2) one live Atlas review of the upgraded files that returns `pass` (the current files have not been reviewed since the formatting upgrade; the last verdict was `fail` on the pre-upgrade formatting).
 
 ## In progress
 
-- Nothing mid-change. Phase 2 acceptance is **not approved**: structured generation and deterministic repair work, local validation passes on the repaired files, and Atlas has produced a reliable verdict — but Atlas's verdict is `fail` on the pre-upgrade formatting, and the upgraded files have not been re-reviewed. `workspace-write` remains unverified.
+- Nothing mid-change. Phase 2 acceptance is **not approved**: local deliverables and 186 tests pass, but `workspace-write` is unverified and the upgraded files have not received a live Atlas verdict. The authorised re-review was deliberately withheld pending the sandbox verification, so no additional spend occurred.
 
 ## Next — after the Founder's Phase 2 decision
 
-1. **One approved re-review of the upgraded repaired files** (deterministic formatting now includes Verification method, Status, Gaps, Pass/Fail, Notes and “How to run”). Estimated < BND 0.003; needs approval. No regeneration is required.
-2. **`workspace-write` verification** (steps below).
+1. **`workspace-write` verification** (exact commands in Step 16). This is the blocker; no paid review should run before it.
+2. **One approved re-review of the upgraded repaired files** (deterministic formatting now includes Verification method, Status, Gaps, Pass/Fail, Notes and “How to run”). Estimated < BND 0.003; no regeneration required.
 3. **Task board UI** for projects, queue, memory, messages and objective reports (endpoints already exist).
 4. **Jailed subprocess sandbox** for code execution: CPU / memory / wall-clock limits, no network.
 5. **Production specialist agents** — deliberately not enabled.
@@ -417,6 +434,7 @@ a second server exits with a clear error.
 - Step 13: **1 review call, BND 0.0023380958**.
 - Step 14: **4 calls, 5,125 in, 2,788 out, 79 reasoning — BND 0.0030793739**.
 - **Step 15: 1 review call, 3,283 in (384 hit / 2,899 miss), 676 out, 0 reasoning — BND 0.0010865797.**
+- **Step 16: 0 paid calls — BND 0.0000000000 (re-review withheld pending workspace-write verification).**
 
 Test ledgers total **BND 0.0488315562**; production ledger **BND 0.0007473851** (4 rows, unchanged). Reasoning is inside completion and never double-billed. The cumulative testing guard reports **BND 0.0504210587** left of its 0.10 cap.
 
@@ -485,7 +503,7 @@ Test ledgers total **BND 0.0488315562**; production ledger **BND 0.0007473851** 
 | Security limitations are disclosed | ✅ | Known issues / risks |
 | `workspace-write` sandbox verification | ⚠️ not run | session policy was `danger-full-access`; exact steps documented for the Founder |
 
-**Phase 2 acceptance status: INCOMPLETE — not approved.** Engineering gates pass: canonical artifacts, structured JSON with deterministic Markdown/matrix generation, a consistency gate before paid review, and a reliable evidence-based reviewer. The gate fails on two items: (1) Atlas's last live verdict is `fail`, based on formatting that has since been fixed deterministically but not re-reviewed; (2) `workspace-write` remains unverified. No automatic paid retry was made.
+**Phase 2 acceptance status: INCOMPLETE — not approved.** Local engineering is green: canonical artifacts, structured JSON with deterministic Markdown/matrix generation, a consistency gate before paid review, 186 mocked tests, and upgraded files that pass local validation (16/16 coverage, 17 test cases). Two mandatory gates remain: (1) genuine `workspace-write` verification — impossible from this session, and the authorised BND 0.005 re-review was therefore **withheld**, so Step 16 spent BND 0; (2) the upgraded files have never had a live Atlas verdict (the last verdict is `fail` on the pre-upgrade formatting). No forced verdict or automatic retry was made.
 
 ### Limitations before vs. after Phase 2 approval
 
