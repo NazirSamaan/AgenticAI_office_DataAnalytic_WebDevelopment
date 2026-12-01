@@ -1,0 +1,198 @@
+"""Typed loaders for config/*.yaml.
+
+Rule: no model ID, price, budget number or schedule constant is ever hardcoded
+in logic. It is read here, validated once, and injected.
+"""
+
+from __future__ import annotations
+
+import os
+from datetime import timedelta, timezone
+from functools import lru_cache
+from pathlib import Path
+from typing import Any
+
+import yaml
+from pydantic import BaseModel, Field
+
+from app.errors import ConfigError
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+CONFIG_DIR = Path(os.environ.get("NEXUS_CONFIG_DIR") or (REPO_ROOT / "config"))
+
+
+def _load_yaml(name: str) -> dict[str, Any]:
+    path = CONFIG_DIR / name
+    if not path.exists():
+        raise ConfigError(f"Missing config file: {path}")
+    try:
+        with path.open("r", encoding="utf-8") as fh:
+            data = yaml.safe_load(fh) or {}
+    except yaml.YAMLError as exc:
+        raise ConfigError(f"Invalid YAML in {path}: {exc}") from exc
+    if not isinstance(data, dict):
+        raise ConfigError(f"{path} must contain a mapping at the top level")
+    return data
+
+
+# --------------------------------------------------------------------------- #
+# Models and pricing
+# --------------------------------------------------------------------------- #
+class TokenPrices(BaseModel):
+    """USD per 1M tokens."""
+
+    cache_hit: float
+    cache_miss: float
+    output: float
+
+
+class ModelPricing(BaseModel):
+    peak: TokenPrices
+    off_peak: TokenPrices
+
+    def prices(self, peak: bool) -> TokenPrices:
+        return self.peak if peak else self.off_peak
+
+
+class ModelSpec(BaseModel):
+    provider_model: str
+    version: str
+    tier: str
+    max_output_tokens: int
+    concurrency_limit: int = 0
+    capabilities: dict[str, bool] = Field(default_factory=dict)
+    pricing_per_1m_tokens_usd: ModelPricing
+
+
+class ApiConfig(BaseModel):
+    base_url: str
+    protocol: str
+    context_window_tokens: int
+    max_output_tokens: int
+
+
+class DocsInfo(BaseModel):
+    source: str
+    retrieved: str
+    pages: list[str] = Field(default_factory=list)
+
+
+class CircuitBreakerConfig(BaseModel):
+    failure_threshold: int = 5
+    cooldown_seconds: float = 60.0
+
+
+class Defaults(BaseModel):
+    model: str
+    advanced_model: str
+    thinking: bool = True
+    reasoning_effort: str = "high"
+    timeout_seconds: float = 120.0
+    max_retries: int = 3
+    backoff_base_seconds: float = 1.0
+    backoff_max_seconds: float = 20.0
+    circuit_breaker: CircuitBreakerConfig = Field(default_factory=CircuitBreakerConfig)
+
+
+class ModelsConfig(BaseModel):
+    api: ApiConfig
+    docs: DocsInfo
+    defaults: Defaults
+    models: dict[str, ModelSpec]
+
+    def spec(self, name: str | None = None) -> ModelSpec:
+        key = name or self.defaults.model
+        if key not in self.models:
+            raise ConfigError(f"Unknown model '{key}'. Known models: {sorted(self.models)}")
+        return self.models[key]
+
+
+# --------------------------------------------------------------------------- #
+# Budget
+# --------------------------------------------------------------------------- #
+class FxConfig(BaseModel):
+    bnd_per_usd: float
+    source: str = ""
+    as_of: str = ""
+
+
+class BudgetAmounts(BaseModel):
+    monthly_preferred_bnd: float
+    monthly_hard_cap_bnd: float
+    emergency_reserve_bnd: float
+    daily_target_bnd: float
+
+
+class LimitsConfig(BaseModel):
+    max_concurrent_paid_requests: int = 2
+
+
+class RoutingConfig(BaseModel):
+    default_model: str
+    advanced_model: str
+    pro_reasons: list[str] = Field(default_factory=list)
+    pro_monthly_cap_bnd: float = 0.0
+
+
+class ApprovalsConfig(BaseModel):
+    spend_threshold_bnd: float
+    always_require_approval: list[str] = Field(default_factory=list)
+
+
+class BudgetConfig(BaseModel):
+    currency: str = "BND"
+    fx: FxConfig
+    budgets: BudgetAmounts
+    limits: LimitsConfig
+    routing: RoutingConfig
+    approvals: ApprovalsConfig
+
+    def usd_to_bnd(self, usd: float) -> float:
+        return usd * self.fx.bnd_per_usd
+
+    def bnd_to_usd(self, bnd: float) -> float:
+        return bnd / self.fx.bnd_per_usd
+
+    @property
+    def reserve_floor_bnd(self) -> float:
+        return self.budgets.monthly_hard_cap_bnd - self.budgets.emergency_reserve_bnd
+
+
+# --------------------------------------------------------------------------- #
+# Schedule
+# --------------------------------------------------------------------------- #
+class PeakWindow(BaseModel):
+    start: str  # "HH:MM" UTC
+    end: str
+
+
+class ScheduleConfig(BaseModel):
+    timezone_local: str = "Asia/Brunei"
+    utc_offset_hours: float = 8.0
+    peak_utc_windows: list[PeakWindow] = Field(default_factory=list)
+    peak_days_utc: list[int] = Field(default_factory=list)
+    cn_public_holidays: list[str] = Field(default_factory=list)
+    defer_non_urgent_to_off_peak: bool = True
+
+    @property
+    def local_tz(self) -> timezone:
+        # Fixed offset on purpose: Brunei has no DST and Windows lacks tzdata.
+        return timezone(timedelta(hours=self.utc_offset_hours))
+
+
+# --------------------------------------------------------------------------- #
+# Loaders
+# --------------------------------------------------------------------------- #
+@lru_cache(maxsize=1)
+def load_models() -> ModelsConfig:
+    return ModelsConfig.model_validate(_load_yaml("models.yaml"))
+
+
+@lru_cache(maxsize=1)
+def load_budget() -> BudgetConfig:
+    return BudgetConfig.model_validate(_load_yaml("budget.yaml"))
+
+
+@lru_cache(maxsize=1)
+def load_schedule() -> ScheduleConfig:
+    return ScheduleConfig.model_validate(_load_yaml("schedule.yaml"))

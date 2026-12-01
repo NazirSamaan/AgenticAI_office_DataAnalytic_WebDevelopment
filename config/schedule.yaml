@@ -1,0 +1,21 @@
+# Time and peak/off-peak schedule.
+# Brunei is UTC+8 year-round (no DST), same as Beijing time.
+timezone_local: "Asia/Brunei"
+utc_offset_hours: 8
+
+# Peak windows in UTC, Monday-Friday, excluding Chinese public holidays.
+# 01:00-04:00 UTC = 09:00-12:00 Brunei
+# 06:00-10:00 UTC = 14:00-18:00 Brunei
+peak_utc_windows:
+  - { start: "01:00", end: "04:00" }
+  - { start: "06:00", end: "10:00" }
+
+peak_days_utc: [0, 1, 2, 3, 4]   # Mon=0 .. Sun=6
+
+# Chinese public holidays are off-peak all day. Filled from the official
+# State Council calendar; empty means "not yet verified for this year",
+# which only ever makes us over-estimate cost (safe direction).
+cn_public_holidays: []
+
+# Non-urgent work waits for off-peak. Urgent Founder requests always run now.
+defer_non_urgent_to_off_peak: true

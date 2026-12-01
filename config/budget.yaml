@@ -1,0 +1,44 @@
+# Budget configuration — enforced in backend code, never by prompting an agent.
+# All money in BND unless the key says otherwise.
+
+currency: "BND"
+
+fx:
+  # DeepSeek bills in USD; we budget in BND.
+  bnd_per_usd: 1.291088
+  source: "https://open.er-api.com/v6/latest/USD (exchangerate-api.com)"
+  as_of: "2026-12-01T00:02:31Z"
+
+budgets:
+  monthly_preferred_bnd: 12.00
+  monthly_hard_cap_bnd: 15.00
+  # The slice between preferred and hard cap. Critical/Founder-approved work only.
+  emergency_reserve_bnd: 3.00
+  daily_target_bnd: 0.40
+
+limits:
+  max_concurrent_paid_requests: 2
+
+routing:
+  default_model: "deepseek-flash"
+  advanced_model: "deepseek-v4-pro"
+  # Pro is only allowed when the router can name one of these reasons AND budget allows.
+  pro_reasons:
+    - multi_step_reasoning
+    - architecture_design
+    - financial_analysis
+    - legal_analysis
+    - hard_debugging
+  # Hard ceiling on Pro usage so Flash stays the workhorse.
+  pro_monthly_cap_bnd: 4.00
+
+approvals:
+  # Founder approval required before any single task can spend more than this.
+  spend_threshold_bnd: 0.50
+  # Actions that always require human approval, regardless of cost.
+  always_require_approval:
+    - external_communication
+    - purchase_or_payment
+    - production_deploy
+    - destructive_action
+    - network_access_outside_allowlist
