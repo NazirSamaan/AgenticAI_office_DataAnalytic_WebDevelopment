@@ -51,6 +51,7 @@ class ObjectiveService:
         max_cost_bnd_cap: float = 1.0,
         max_review_rounds: int = 1,
         memory_max_chars: int = 1500,
+        plan_task_max_tokens: int = 2800,
         llm: Any = None,
     ) -> None:
         self.planner = planner
@@ -65,6 +66,7 @@ class ObjectiveService:
         self.max_cost_bnd_cap = max_cost_bnd_cap
         self.max_review_rounds = max_review_rounds
         self.memory_max_chars = memory_max_chars
+        self.plan_task_max_tokens = plan_task_max_tokens
         self.llm = llm
 
     # ------------------------------------------------------------------ #
@@ -289,12 +291,18 @@ class ObjectiveService:
                 assignee=str(task["owner"]),
                 dependencies=dependencies,
                 priority="high" if priority == "critical" else priority,
-                complexity="standard",
+                # Deliverable execution is prose production, not open-ended
+                # reasoning. Thinking tokens are billed inside max_tokens and a
+                # reasoning loop can consume the entire output budget (observed
+                # live: 2 800 reasoning tokens, empty deliverable), so planning
+                # tasks and repairs run with thinking off.
+                complexity="routine",
                 kind="plan_task",
                 critical=priority == "critical",
                 max_attempts=2,
                 project_id=project_id,
                 scheduled_for=scheduled,
+                max_output_tokens=self.plan_task_max_tokens,
                 created_by=created_by,
             )
             mapping[str(task["id"])] = created["id"]
@@ -363,12 +371,13 @@ class ObjectiveService:
                 assignee=str(source["owner"]),
                 dependencies=[original_id] if original_id else [],
                 priority="high",
-                complexity="standard",
+                complexity="routine",
                 kind="repair",
                 max_attempts=1,
                 project_id=project_id,
                 scheduled_for=self.scheduler.schedule_for(urgent=True),
                 review_round=1,
+                max_output_tokens=self.plan_task_max_tokens,
                 created_by=created_by,
             )
             repair_ids.append(created["id"])

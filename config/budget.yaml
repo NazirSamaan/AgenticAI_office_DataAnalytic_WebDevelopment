@@ -42,3 +42,9 @@ approvals:
     - production_deploy
     - destructive_action
     - network_access_outside_allowlist
+
+testing:
+  # Cumulative ceiling across ALL run-scoped/test databases, enforced by the
+  # spend guard before every paid call in test mode (NEXUS_HARD_CAP_BND set).
+  # Production runs are governed by budgets above instead.
+  cumulative_cap_bnd: 0.10

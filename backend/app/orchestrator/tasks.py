@@ -95,6 +95,7 @@ class TaskStore:
         scheduled_for: datetime | str | None = None,
         deadline_at: datetime | str | None = None,
         review_round: int = 0,
+        max_output_tokens: int | None = None,
         created_by: str = "founder",
     ) -> dict[str, Any]:
         subject = (subject or "").strip()
@@ -110,6 +111,8 @@ class TaskStore:
         max_attempts = _clamp_attempts(max_attempts)
         if review_round < 0:
             raise TaskValidationError("review_round must not be negative")
+        if max_output_tokens is not None and not 1 <= int(max_output_tokens) <= 100_000:
+            raise TaskValidationError("max_output_tokens must be between 1 and 100000")
 
         deps = list(dict.fromkeys(dependencies))
         task_id = str(uuid.uuid4())
@@ -150,8 +153,8 @@ class TaskStore:
                 "INSERT INTO tasks (id, parent_id, project_id, created_at, updated_at,"
                 " subject, description, assignee, status, priority, complexity, kind,"
                 " critical, attempts, max_attempts, created_by, scheduled_for,"
-                " deadline_at, review_round)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)",
+                " deadline_at, review_round, max_output_tokens)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?)",
                 (
                     task_id,
                     parent_id,
@@ -170,6 +173,7 @@ class TaskStore:
                     scheduled,
                     deadline,
                     review_round,
+                    int(max_output_tokens) if max_output_tokens is not None else None,
                 ),
             )
             conn.executemany(

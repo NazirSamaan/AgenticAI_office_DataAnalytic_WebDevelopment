@@ -43,8 +43,10 @@ from app.orchestrator.tasks import STATUSES as TASK_STATUSES
 from app.orchestrator.tasks import TaskStore
 from app.orchestrator.worker import OrchestrationWorker
 from app.projects import ProjectStore
+from app.runtime_lock import ProcessLock
 from app.scheduling import Scheduler
-from app.settings import Settings, get_settings
+from app.settings import Settings, get_settings, local_data_dir
+from app.spend_guard import SpendRegistry
 
 logger = logging.getLogger("nexus")
 
@@ -84,6 +86,7 @@ class TaskCreateRequest(BaseModel):
     kind: str = Field(default="work", max_length=64)
     critical: bool = False
     max_attempts: int | None = Field(default=None, ge=1, le=10)
+    max_output_tokens: int | None = Field(default=None, ge=1, le=100_000)
     created_by: str = Field(default="founder", min_length=1, max_length=64)
     project_id: str | None = None
     scheduled_for: datetime | None = None
@@ -155,6 +158,11 @@ def create_app(
         orchestration_cfg = load_orchestration()
         orchestrator_cfg = orchestration_cfg.orchestrator
 
+        # Enforce the single-process assumption the concurrency ceiling, worker
+        # and recovery all rely on.
+        process_lock = ProcessLock(settings.nexus_data_dir / "nexus.lock")
+        process_lock.acquire()
+
         applied = apply_migrations(settings.db_path)
         if applied:
             logger.info("Applied migrations: %s", ", ".join(applied))
@@ -173,6 +181,27 @@ def create_app(
         )
         scheduler = Scheduler(schedule_cfg)
 
+        # Test mode = a tightened monthly hard cap. In that mode a cumulative
+        # guard sums every recorded test ledger, so separate run databases
+        # cannot bypass the overall testing budget.
+        spend_registry: SpendRegistry | None = None
+        spend_guard = None
+        if settings.nexus_hard_cap_bnd is not None:
+            registry_path = settings.nexus_spend_registry or (
+                REPO_ROOT / "data" / "spend-registry.json"
+            )
+            spend_registry = SpendRegistry(registry_path)
+            spend_registry.register(settings.db_path)
+            if settings.nexus_spend_registry is None:
+                # Include every earlier run-scoped ledger and the production
+                # ledger, so the cumulative cap covers all known real spend.
+                spend_registry.discover(REPO_ROOT / "data", "live-*/nexus.db")
+                production = local_data_dir() / "nexus.db"
+                if production.exists():
+                    spend_registry.register(production)
+            testing_cap = budget_cfg.testing.cumulative_cap_bnd
+            spend_guard = lambda: spend_registry.remaining_bnd(testing_cap)  # noqa: E731
+
         llm = (
             LLMService(
                 api_key=api_key,
@@ -183,6 +212,7 @@ def create_app(
                 transport=transport,
                 allow_paid_calls=not settings.nexus_disable_paid_calls,
                 controls=controls,
+                spend_guard=spend_guard,
             )
             if api_key
             else None
@@ -291,6 +321,7 @@ def create_app(
                 max_cost_bnd_cap=orchestrator_cfg.max_objective_cost_bnd,
                 max_review_rounds=orchestrator_cfg.max_review_rounds,
                 memory_max_chars=orchestration_cfg.memory.max_injected_chars,
+                plan_task_max_tokens=orchestrator_cfg.plan_task_max_tokens,
                 llm=llm,
             )
             if llm is not None and orchestrator.agents
@@ -333,6 +364,7 @@ def create_app(
             await worker.stop()
             if llm is not None:
                 await llm.aclose()
+            process_lock.release()
 
     app = FastAPI(title="Nexus AI Office", version=__version__, lifespan=lifespan)
 
@@ -499,6 +531,11 @@ def create_app(
             kind=body.kind,
             critical=body.critical,
             max_attempts=min(requested, cfg.max_attempts_cap),
+            max_output_tokens=(
+                min(body.max_output_tokens, cfg.task_max_tokens_cap)
+                if body.max_output_tokens
+                else None
+            ),
             project_id=body.project_id,
             scheduled_for=scheduled,
             deadline_at=body.deadline_at,

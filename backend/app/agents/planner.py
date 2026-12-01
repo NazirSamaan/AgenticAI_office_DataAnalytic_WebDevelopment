@@ -51,6 +51,10 @@ REVIEW_SCHEMA: dict[str, Any] = {
 }
 
 MAX_REVIEW_FINDINGS = 3
+# The reviewer must see the actual work product, not a teaser. 1 200 chars was
+# short enough that a complete document was judged "truncated" because its
+# later sections were cut off in the prompt.
+MAX_REVIEW_OUTPUT_CHARS = 6000
 
 
 class AtlasPlanner:
@@ -323,7 +327,7 @@ class AtlasPlanner:
             )
             if description:
                 lines.append(f"acceptance/context: {description[:700]}")
-            lines.append(output[:1200] or "(empty output)")
+            lines.append(output[:MAX_REVIEW_OUTPUT_CHARS] or "(empty output)")
             lines.append("")
         lines.extend(
             [

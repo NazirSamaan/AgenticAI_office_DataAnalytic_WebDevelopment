@@ -17,6 +17,14 @@ from app.errors import MissingApiKeyError
 BACKEND_DIR = Path(__file__).resolve().parents[1]
 
 
+def local_data_dir() -> Path:
+    """The OS-local default data directory, ignoring NEXUS_DATA_DIR."""
+    if sys.platform == "win32":
+        base = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
+        return Path(base) / "NexusAI"
+    return Path.home() / ".local" / "share" / "nexusai"
+
+
 def _default_data_dir() -> Path:
     """Keep the live SQLite file out of the OneDrive-synced project folder.
 
@@ -26,10 +34,7 @@ def _default_data_dir() -> Path:
     override = os.environ.get("NEXUS_DATA_DIR")
     if override:
         return Path(override).expanduser()
-    if sys.platform == "win32":
-        base = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
-        return Path(base) / "NexusAI"
-    return Path.home() / ".local" / "share" / "nexusai"
+    return local_data_dir()
 
 
 class Settings(BaseSettings):
@@ -59,6 +64,10 @@ class Settings(BaseSettings):
     # Where objective deliverables are written. Defaults to
     # <repo>/data/projects; tests point this at their own temp directory.
     nexus_deliverables_dir: Path | None = None
+    # Cumulative spend guard across run-scoped/test databases. Defaults to
+    # <repo>/data/spend-registry.json and is only active when the hard cap is
+    # overridden for a test run.
+    nexus_spend_registry: Path | None = None
 
     @property
     def db_path(self) -> Path:

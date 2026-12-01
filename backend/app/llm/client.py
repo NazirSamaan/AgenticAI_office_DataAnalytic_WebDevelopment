@@ -32,6 +32,7 @@ from app.config import BudgetConfig, ModelsConfig, ScheduleConfig
 from app.errors import (
     AuthError,
     BadRequestError,
+    BudgetExceededError,
     CircuitOpenError,
     LLMError,
     LLMTimeoutError,
@@ -103,10 +104,14 @@ class LLMService:
         rng: random.Random | None = None,
         allow_paid_calls: bool = True,
         controls: "ControlPlane | None" = None,
+        spend_guard: Callable[[], float] | None = None,
     ) -> None:
         self._api_key = api_key
         self.allow_paid_calls = allow_paid_calls
         self.controls = controls
+        # Returns the BND still available under the cumulative testing cap, or
+        # None when the guard is inactive. Checked before every reservation.
+        self.spend_guard = spend_guard
         self.models = models_cfg
         self.budget_cfg = budget_cfg
         self.budget = budget
@@ -523,6 +528,16 @@ class LLMService:
             spec=spec,
             peak=peak,
         )
+        if self.spend_guard is not None:
+            remaining = float(self.spend_guard())
+            worst_bnd = self.budget_cfg.usd_to_bnd(worst_case)
+            if worst_bnd > remaining:
+                raise BudgetExceededError(
+                    "test_cumulative_cap",
+                    "Cumulative testing cap reached: the worst-case cost of this "
+                    f"call ({worst_bnd:.6f} BND) exceeds the {remaining:.6f} BND "
+                    "left across all recorded test ledgers. No request was sent.",
+                )
         reservation = self.budget.reserve(
             agent=agent,
             task_id=task_id,

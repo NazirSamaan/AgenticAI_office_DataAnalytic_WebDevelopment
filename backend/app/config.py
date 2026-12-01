@@ -139,6 +139,17 @@ class ApprovalsConfig(BaseModel):
     always_require_approval: list[str] = Field(default_factory=list)
 
 
+class CumulativeBudget(BaseModel):
+    """Cumulative ceiling across run-scoped/test ledgers.
+
+    Production budgets cover the production database. Live acceptance runs use
+    separate databases, so this is the guard that keeps their *total* real spend
+    bounded no matter how many test databases exist.
+    """
+
+    cumulative_cap_bnd: float = Field(default=0.10, gt=0)
+
+
 class BudgetConfig(BaseModel):
     currency: str = "BND"
     fx: FxConfig
@@ -146,6 +157,7 @@ class BudgetConfig(BaseModel):
     limits: LimitsConfig
     routing: RoutingConfig
     approvals: ApprovalsConfig
+    testing: CumulativeBudget = Field(default_factory=CumulativeBudget)
 
     def usd_to_bnd(self, usd: float) -> float:
         return usd * self.fx.bnd_per_usd
@@ -194,7 +206,12 @@ class OrchestratorSettings(BaseModel):
     worker_tick_seconds: float = Field(default=20.0, ge=1.0)
     max_plan_tasks: int = Field(default=8, ge=1, le=20)
     max_review_rounds: int = Field(default=1, ge=0, le=2)
-    planner_max_tokens: int = Field(default=1600, ge=200)
+    planner_max_tokens: int = Field(default=2000, ge=200)
+    # Deliverable tasks (plan/review artefacts) get a larger output ceiling
+    # because the model's reasoning tokens are part of max_tokens. The cap
+    # bounds any caller-supplied value.
+    plan_task_max_tokens: int = Field(default=2800, ge=200, le=8000)
+    task_max_tokens_cap: int = Field(default=4000, ge=200, le=8000)
     max_objective_cost_bnd: float = Field(default=1.0, gt=0)
 
 

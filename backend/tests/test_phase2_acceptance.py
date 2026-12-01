@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sqlite3
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -27,6 +28,7 @@ from app.config import (
     ModelsConfig,
     OrchestratorSettings,
     ScheduleConfig,
+    CumulativeBudget,
     load_budget,
     load_models,
     load_schedule,
@@ -35,6 +37,8 @@ from app.control import ControlPlane
 from app.db.audit import AuditLog
 from app.db.migrate import apply_migrations
 from app.errors import (
+    BudgetExceededError,
+    ConfigError,
     EmergencyStopActive,
     MessagingError,
     PlanValidationError,
@@ -53,8 +57,10 @@ from app.orchestrator.runner import TaskOutcome
 from app.orchestrator.tasks import TaskStore
 from app.orchestrator.worker import OrchestrationWorker
 from app.projects import ProjectStore
+from app.runtime_lock import ProcessLock
 from app.scheduling import Scheduler
 from app.settings import Settings
+from app.spend_guard import SpendRegistry
 
 FIXTURE_AGENTS = Path(__file__).parent / "fixtures" / "agents"
 FAKE_KEY = "FAKE_TEST_KEY_NOT_REAL"
@@ -118,7 +124,12 @@ REVIEW_REVISE: dict[str, Any] = {
 # --------------------------------------------------------------------------- #
 # fixture builders
 # --------------------------------------------------------------------------- #
-def completion(content: str) -> dict[str, Any]:
+def completion(
+    content: str,
+    *,
+    finish_reason: str = "stop",
+    usage: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     return {
         "id": "chatcmpl-test",
         "object": "chat.completion",
@@ -127,10 +138,10 @@ def completion(content: str) -> dict[str, Any]:
             {
                 "index": 0,
                 "message": {"role": "assistant", "content": content},
-                "finish_reason": "stop",
+                "finish_reason": finish_reason,
             }
         ],
-        "usage": USAGE,
+        "usage": usage or USAGE,
     }
 
 
@@ -678,6 +689,24 @@ async def test_a_third_stage_task_receives_transitive_upstream_outputs(
     assert "Reuse any identifier codes" in third_prompt
 
 
+def test_the_review_prompt_contains_the_full_deliverable() -> None:
+    output = "A" * 1400 + "TAIL-MARKER after the old 1200-character cut"
+    prompt = AtlasPlanner._review_prompt(  # type: ignore[arg-type]
+        None,
+        "objective",
+        [
+            {
+                "subject": "T1",
+                "assignee": "stub_a",
+                "status": "completed",
+                "description": "Acceptance criteria:\n- be complete",
+                "output": output,
+            }
+        ],
+    )
+    assert "TAIL-MARKER" in prompt, "the reviewer must see beyond the first 1 200 chars"
+
+
 def test_the_review_prompt_checks_acceptance_and_identifiers() -> None:
     prompt = AtlasPlanner._review_prompt(  # type: ignore[arg-type]
         None,
@@ -772,6 +801,17 @@ async def test_objective_end_to_end_with_two_stub_agents(db_path: Path) -> None:
     assert result["review"]["verdict"] == "pass"
     assert len(result["tasks"]) == 2
     assert all(task["status"] == "completed" for task in result["tasks"])
+    assert all(task["max_output_tokens"] == 2800 for task in result["tasks"])
+    task_calls = [
+        call
+        for call in scripted.calls
+        if any(
+            "Delegated task:" in str(message.get("content") or "")
+            for message in call.get("messages") or []
+        )
+    ]
+    assert task_calls and all(call["max_tokens"] == 2800 for call in task_calls)
+    assert all(call["thinking"] == {"type": "disabled"} for call in task_calls)
     assert result["plan"]["tasks"][1]["depends_on"] == ["T1"]
     assert result["spent_bnd"] > 0
     assert result["estimate"]["total_bnd"] > 0
@@ -1058,3 +1098,208 @@ def test_objective_api_runs_the_whole_workflow(tmp_path: Path) -> None:
 
         ledger = client.get("/api/budget/requests").json()["requests"]
         assert ledger and all(row["status"] == "ok" for row in ledger)
+
+
+# --------------------------------------------------------------------------- #
+# Step 11: output limits, truncation, single process, cumulative spend
+# --------------------------------------------------------------------------- #
+async def test_task_output_limit_is_passed_to_the_api(db_path: Path) -> None:
+    payloads: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        payloads.append(json.loads(request.content))
+        return httpx.Response(200, json=completion("done"))
+
+    stack = build_stack(db_path, handler=handler)
+    task = stack.tasks.create(
+        subject="long deliverable", assignee="stub_a", max_output_tokens=1234
+    )
+    summary = await stack.engine.drain()
+    await stack.aclose()
+
+    assert summary["completed"] == 1
+    assert task["max_output_tokens"] == 1234
+    assert payloads[0]["max_tokens"] == 1234
+    assert payloads[0]["thinking"] == {"type": "enabled"}
+
+
+async def test_a_truncated_response_is_never_a_completed_deliverable(
+    db_path: Path,
+) -> None:
+    truncated_usage = {
+        "prompt_tokens": 500,
+        "completion_tokens": 2800,
+        "prompt_cache_hit_tokens": 0,
+        "prompt_cache_miss_tokens": 500,
+        "completion_tokens_details": {"reasoning_tokens": 1200},
+        "total_tokens": 3300,
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json=completion(
+                "partial deliverable", finish_reason="length", usage=truncated_usage
+            ),
+        )
+
+    stack = build_stack(db_path, handler=handler)
+    first = stack.tasks.create(
+        subject="T1 requirements", assignee="stub_a", max_attempts=1
+    )
+    dependent = stack.tasks.create(
+        subject="T2 checklist", assignee="stub_b", dependencies=[first["id"]]
+    )
+    summary = await stack.engine.drain()
+    await stack.aclose()
+
+    assert summary["completed"] == 0
+    assert summary["failed"] == 1
+    stored = stack.tasks.get(first["id"])
+    assert stored["status"] == "failed"
+    assert "truncated" in stored["error"]
+    assert "max_tokens=agent default" in stored["error"]
+    # A downstream task must not run on an incomplete prerequisite.
+    assert stack.tasks.get(dependent["id"])["status"] == "cancelled"
+
+
+async def test_a_truncated_attempt_is_retried_when_attempts_remain(
+    db_path: Path,
+) -> None:
+    calls = {"count": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls["count"] += 1
+        if calls["count"] == 1:
+            return httpx.Response(
+                200,
+                json=completion("cut off", finish_reason="length"),
+            )
+        return httpx.Response(200, json=completion("complete answer"))
+
+    stack = build_stack(db_path, handler=handler)
+    task = stack.tasks.create(subject="retry me", assignee="stub_a")
+    summary = await stack.engine.drain()
+    await stack.aclose()
+
+    assert summary["retried"] == 1
+    assert summary["completed"] == 1
+    final = stack.tasks.get(task["id"])
+    assert final["status"] == "completed"
+    assert final["output"] == "complete answer"
+    assert final["attempts"] == 2
+
+
+async def test_incomplete_structured_json_is_rejected_after_one_repair(
+    db_path: Path,
+) -> None:
+    calls = {"count": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls["count"] += 1
+        return httpx.Response(200, json=completion('{"objective": "cut'))
+
+    stack = build_stack(db_path, handler=handler)
+    with pytest.raises(SchemaValidationError):
+        await stack.llm.complete_json(
+            schema={
+                "type": "object",
+                "required": ["objective", "tasks"],
+                "properties": {"objective": {"type": "string"}},
+            },
+            agent="atlas",
+            messages=[{"role": "user", "content": "return json"}],
+            max_tokens=200,
+        )
+    await stack.aclose()
+    assert calls["count"] == 2, "one repair attempt, then a typed failure"
+
+
+async def test_objective_with_only_truncated_tasks_writes_no_deliverables(
+    db_path: Path,
+) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content)
+        text = "\n".join(
+            str(message.get("content") or "")
+            for message in payload.get("messages") or []
+            if message.get("role") == "user"
+        )
+        if "Return json only, matching this schema" in text:
+            return httpx.Response(200, json=completion(json.dumps(PLAN)))
+        if "Review the delivered work" in text:
+            return httpx.Response(200, json=completion(json.dumps(REVIEW_PASS)))
+        return httpx.Response(
+            200, json=completion("truncated", finish_reason="length")
+        )
+
+    stack = build_stack(db_path, handler=handler)
+    result = await stack.objectives.submit(
+        "Create a requirements document and QA checklist.", max_cost_bnd=0.05, urgent=True
+    )
+    await stack.aclose()
+
+    assert result["status"] == "needs_attention"
+    assert result["deliverables"] == []
+    assert all(task["status"] in ("failed", "cancelled") for task in result["tasks"])
+
+
+def test_the_single_process_lock_refuses_a_second_server(tmp_path: Path) -> None:
+    path = tmp_path / "nexus.lock"
+    first = ProcessLock(path)
+    first.acquire()
+    try:
+        with pytest.raises(ConfigError) as error:
+            ProcessLock(path).acquire()
+        assert "single" in str(error.value).lower() or "only one" in str(error.value).lower()
+    finally:
+        first.release()
+
+    second = ProcessLock(path)
+    second.acquire()
+    second.release()
+
+
+async def test_cumulative_test_spend_guard_blocks_before_the_network(
+    db_path: Path,
+) -> None:
+    other = db_path.parent / "other-run.db"
+    apply_migrations(other)
+    with sqlite3.connect(other) as conn:
+        conn.execute(
+            "INSERT INTO cost_ledger (created_at, month, day, agent, model, peak,"
+            " cost_usd, cost_bnd, status) VALUES (?, ?, ?, ?, ?, 0, 0.04, 0.05, 'ok')",
+            ("2026-12-01T00:00:00+00:00", "2026-12", "2026-12-01", "atlas", "deepseek-flash"),
+        )
+
+    registry = SpendRegistry(db_path.parent / "spend-registry.json")
+    registry.register(other)
+    assert registry.cumulative_bnd() == pytest.approx(0.05, abs=1e-9)
+    assert registry.remaining_bnd(0.0501) == pytest.approx(0.0001, abs=1e-9)
+
+    budget_cfg = load_budget().model_copy(
+        update={"testing": CumulativeBudget(cumulative_cap_bnd=0.0501)}
+    )
+    calls: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        return httpx.Response(200, json=completion("should not happen"))
+
+    service = LLMService(
+        api_key=FAKE_KEY,
+        models_cfg=load_models(),
+        budget_cfg=budget_cfg,
+        budget=BudgetEngine(db_path, budget_cfg, utc_offset_hours=8.0),
+        schedule_cfg=load_schedule(),
+        transport=httpx.MockTransport(handler),
+        spend_guard=lambda: registry.remaining_bnd(0.0501),
+    )
+    with pytest.raises(BudgetExceededError) as error:
+        await service.complete(
+            agent="atlas", messages=[{"role": "user", "content": "hi"}], max_tokens=900
+        )
+    await service.aclose()
+
+    assert error.value.reason == "test_cumulative_cap"
+    assert calls == []

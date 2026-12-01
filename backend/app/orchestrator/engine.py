@@ -337,6 +337,28 @@ class Orchestrator:
             self._after_failure(task, updated)
             return self._from(updated)
 
+        finish = str(outcome.finish_reason or "").lower()
+        if finish not in ("", "stop"):
+            # DeepSeek reports "length" when max_tokens (reasoning + content)
+            # ran out. An incomplete deliverable must never be marked completed.
+            detail = (
+                "truncated at the output limit"
+                if finish == "length"
+                else f"stopped early with finish_reason={finish!r}"
+            )
+            updated = self.store.fail(
+                task_id,
+                error=(
+                    f"Model output {detail}; "
+                    f"max_tokens={task.get('max_output_tokens') or 'agent default'}, "
+                    f"completion={outcome.completion_tokens}, "
+                    f"reasoning={outcome.reasoning_tokens}."
+                ),
+                cost_bnd=outcome.cost_bnd,
+            )
+            self._after_failure(task, updated)
+            return self._from(updated)
+
         updated = self.store.complete(
             task_id,
             output=outcome.output,

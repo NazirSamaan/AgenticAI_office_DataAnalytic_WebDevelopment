@@ -29,9 +29,14 @@ orchestrator:
   # Atlas planning limits.
   max_plan_tasks: 8
   max_review_rounds: 1
-  # Planning and review produce structured JSON; 900 tokens (the chat limit)
-  # can cut the JSON mid-string. This is the ceiling for those two calls.
-  planner_max_tokens: 2000
+  # Planning and review produce structured JSON; the ceiling must cover the
+  # model's reasoning tokens too (they are inside max_tokens).
+  planner_max_tokens: 2600
+  # Deliverable tasks need more room than a status note. This is the output
+  # ceiling for plan/repair tasks; callers may ask for less, never more than
+  # task_max_tokens_cap.
+  plan_task_max_tokens: 2800
+  task_max_tokens_cap: 4000
   # Hard ceiling on any single objective run, in BND. A caller may ask for a
   # lower cap; the backend refuses anything above this.
   max_objective_cost_bnd: 1.00

@@ -25,11 +25,28 @@ ID_PATTERN = re.compile(r"\b([A-Z]{2,5}-\d{1,4})\b")
 CHECKLIST_OWN_PREFIXES = ("QC-", "TC-", "CHK-", "QA-")
 MIN_BODY_CHARS = 80
 CHECKLIST_MARKERS = ("checklist", "qa-", "qc-")
+MATRIX_MARKERS = ("trace", "matrix")
+
+
+def is_matrix(name: str, text: str) -> bool:
+    lowered = f"{name} {text[:300]}".lower()
+    return any(marker in lowered for marker in MATRIX_MARKERS)
 
 
 def is_checklist(name: str, text: str) -> bool:
     lowered = f"{name} {text[:400]}".lower()
-    return any(marker in lowered for marker in CHECKLIST_MARKERS) or "| qc-" in lowered
+    return (not is_matrix(name, text)) and (
+        any(marker in lowered for marker in CHECKLIST_MARKERS) or "| qc-" in lowered
+    )
+
+
+def table_codes(body: str) -> set[str]:
+    """Identifier codes that actually appear in a markdown table row."""
+    codes: set[str] = set()
+    for line in body.splitlines():
+        if "|" in line:
+            codes |= set(ID_PATTERN.findall(line))
+    return codes
 
 
 def check(project_dir: Path, expected: int | None = None) -> int:
@@ -55,17 +72,28 @@ def check(project_dir: Path, expected: int | None = None) -> int:
 
     defined: set[str] = set()
     checklists: list[tuple[Path, set[str]]] = []
+    checklist_rows: set[str] = set()
+    matrices: list[tuple[Path, set[str]]] = []
     for path, body in bodies.items():
         codes = set(ID_PATTERN.findall(body))
-        if is_checklist(path.name, body):
+        if is_matrix(path.name, body):
+            matrices.append((path, table_codes(body)))
+            print(
+                f"{path.name}: traceability matrix, "
+                f"{len(table_codes(body))} table identifiers"
+            )
+        elif is_checklist(path.name, body):
+            rows = table_codes(body)
             references = {
                 code
-                for code in codes
+                for code in rows
                 if not code.startswith(CHECKLIST_OWN_PREFIXES)
             }
             checklists.append((path, references))
+            checklist_rows |= rows
             print(
-                f"{path.name}: checklist, {len(references)} requirement references"
+                f"{path.name}: checklist, {len(references)} requirement references, "
+                f"{len(rows)} table rows"
             )
         else:
             defined |= codes
@@ -76,6 +104,15 @@ def check(project_dir: Path, expected: int | None = None) -> int:
         if missing:
             problems.append(
                 f"{path.name}: references undefined identifier(s): {', '.join(missing)}"
+            )
+
+    for path, codes in matrices:
+        allowed = defined | checklist_rows
+        missing = sorted(codes - allowed)
+        if missing:
+            problems.append(
+                f"{path.name}: cites identifier(s) no delivered document defines: "
+                f"{', '.join(missing)}"
             )
 
     if problems:

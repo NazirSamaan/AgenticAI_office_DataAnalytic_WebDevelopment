@@ -27,6 +27,7 @@ class TaskOutcome:
     reasoning_tokens: int = 0
     model: str = ""
     routing_reason: str = ""
+    finish_reason: str = ""
 
 
 @runtime_checkable
@@ -71,10 +72,11 @@ class AgentTaskRunner:
         upstream = self._upstream(task)
         if upstream:
             messages[1]["content"] = f"{messages[1]['content']}\n\n{upstream}"
+        max_tokens = int(task.get("max_output_tokens") or self.profile.max_tokens)
         response = await self.llm.complete(
             agent=self.profile.name,
             messages=messages,
-            max_tokens=self.profile.max_tokens,
+            max_tokens=max_tokens,
             model=decision.model,
             thinking=decision.thinking,
             reasoning_effort=decision.reasoning_effort,
@@ -90,6 +92,7 @@ class AgentTaskRunner:
             reasoning_tokens=response.usage.reasoning_tokens,
             model=response.model,
             routing_reason=decision.reason,
+            finish_reason=response.finish_reason or "",
         )
 
     def _upstream(self, task: Mapping[str, Any]) -> str:

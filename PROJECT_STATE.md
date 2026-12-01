@@ -1,7 +1,7 @@
 # PROJECT_STATE — Nexus AI Office
 
 **Owner:** Founder & Chairman (human). **CEO agent:** Atlas.
-**Last updated:** 2026-12-01 (Phase 2 Step 10 — verification and one clean live attempt; acceptance not approved)
+**Last updated:** 2026-12-01 (Phase 2 Step 11 — truncation resolution and one controlled live attempt)
 **DeepSeek docs read:** 2026-12-01 — <https://api-docs.deepseek.com>
 Pages: Models & Pricing · Rate Limit & Isolation · Token & Token Usage · JSON Output · Tool Calls · Thinking Mode · Context Caching.
 
@@ -120,14 +120,37 @@ Pages: Models & Pricing · Rate Limit & Isolation · Token & Token Usage · JSON
     - **Deliverables:** 7 markdown files, all non-empty, in `data/projects/faf56cac-92fe-4882-8ade-2a141a37a0ce/`; the deliverable checker reports every referenced requirement ID defined. Truncation is a content defect the review caught, not a missing file.
     - **Cumulative known API spend: 40 requests, BND 0.0265210779** (0.0007473851 Phase 1/6 + 0.0160533108 Step 9 + 0.009720382 Step 10). The live ledgers are separate from the production ledger, which still holds only the four early requests.
   - **Sandbox:** still not executable from this session (policy is `danger-full-access`, approvals disabled). Exact restricted-session instructions remain below.
+- **Step 11 — truncation root cause, verification and one controlled live attempt (approved; Phase 2 still NOT approved).**
+  - **Root cause found in two layers.**
+    1. **Output budget vs reasoning.** DeepSeek counts reasoning tokens inside `max_tokens`. In Step 10 the agents had 800 tokens; reasoning used 200–800 of them, leaving little or no content. Step 11 gave deliverable tasks a task-specific **2 800** budget, but one QA correction still spent **2 800 reasoning + 2 800 completion and returned empty content** — the engine correctly failed it (empty-output rule) and recorded the cost.
+    2. **The review was reading a truncation of the deliverable, not the deliverable.** `_review_prompt` cut each output at 1 200 characters. Inspection proves the Step 11 requirements file is complete — FR-01…FR-10, NFR-01…NFR-05, Out-of-scope, Assumptions, Change log, "v1.0 SIGNED OFF — READY FOR QA" — yet Atlas reported it "cut at FR-0". The false `needs_revision` verdict was a prompt-truncation artefact.
+  - **Fixes implemented (mocked-verified, not yet live-verified).**
+    - `006_task_output_budget.sql`: per-task `max_output_tokens`; plan/repair tasks use the configurable `plan_task_max_tokens` (2 800), API callers may request less, hard cap 4 000.
+    - Runner passes the task's limit as the API `max_tokens`; `TaskOutcome` carries `finish_reason`.
+    - Engine never completes a `finish_reason` of `length` / `content_filter`; it fails and retries (and never writes the partial text as a deliverable).
+    - Review now receives up to **6 000 characters per deliverable** (was 1 200) plus acceptance criteria — the actual work, not a teaser.
+    - Deliverable plan/repair tasks now execute with **thinking off** (`complexity=routine`), so reasoning cannot consume the content budget; prompt also requires identifier reuse.
+    - Structured output remains schema-validated with one repair; incomplete JSON raises `SchemaValidationError`.
+    - `scripts/check_deliverables.py` now validates traceability matrices against identifiers actually present in delivered table rows.
+    - **Single-process enforcement:** `app/runtime_lock.py` takes an OS file lock per data directory; a second server fails to start.
+    - **Cumulative spend guard:** `app/spend_guard.py` sums every recorded test ledger **plus the production ledger** (immutable read fallback) and refuses a paid call whose worst-case cost exceeds the testing cap (`config/budget.yaml testing.cumulative_cap_bnd = 0.10`). Active only in test mode (`NEXUS_HARD_CAP_BND` set).
+  - **Automated tests: `163 passed`** (`pytest backend`, exit 0), all mocked, **BND 0.00**. New tests: task-specific `max_tokens` on the wire, `finish_reason=length` failure + dependent cancellation, truncation retry, incomplete-JSON rejection, objective with only truncated tasks writes no deliverables, single-process lock, cumulative spend guard refusing before the network, and review prompt containing the full deliverable beyond 1 200 chars.
+  - **One controlled live attempt** (cap BND 0.03, Flash, off-peak, one POST, no retry): project `d1f12f5b-eefa-4236-a13c-bf4712e458f0`, run DB `data/live-step11/nexus.db`.
+    - 92.19 s; 4 planned tasks over 2 agents; 7 tasks total: 6 completed, 1 failed (the empty-output QA correction); 6 deliverable files (the failed correction correctly produced none).
+    - **Atlas verdict `needs_revision`** — but based on 1 200-char excerpts, so the verdict itself is unreliable; the review-excerpt bug is fixed after the run.
+    - **Cost:** 10 paid calls, prompt **16 881** (cache hit **3 584** / miss **13 297**), completion **13 887**, reasoning **6 909**, **BND 0.0133466223** (44.5% of the cap). All rows `status='ok'`; **0 open reservations**; audit chain valid (11 rows, head `d6041be5…`).
+    - **Deliverables (6, non-empty):** `data/projects/d1f12f5b-…/01-…md` (3 461 B), `02-…md` (4 378 B), `03-…md` (4 311 B), `04-…md` (1 796 B), `05-…md` (2 994 B), `07-…md` (2 036 B). SHA-256 (first 16): `02FA198A84CCAF11`, `E9D18B5123D6D553`, `E9EC4C34D38F22DB`, `A0A4A0098BC13E5D`, `0845CA2B15F14370`, `BFA15884DB5D63B7`.
+    - **Requirement IDs:** identifiers FR-01…FR-10 / NFR-01…NFR-05 are present and consistent across the delivered documents; the matrix-vs-checklist semantic defect remains possible and is now checked by the updated script.
+  - **Cumulative known API spend: 50 requests, BND 0.0398677002** (production **0.0007473851** + test ledgers **0.0391203151**). The testing guard currently reports **BND 0.0601322998** left of its 0.10 cap.
+  - **Sandbox:** not executable from this session; policy remains `danger-full-access`. No sandbox claim is made.
 
 ## In progress
 
-- Nothing mid-change. Phase 2 acceptance is **not approved**: the live attempt ended `needs_revision` because of truncated deliverables, and the workspace-write run is still unverified.
+- Nothing mid-change. Phase 2 acceptance is **not approved**: the live attempt still returned `needs_revision`, the review verdict was produced from truncated excerpts (bug now fixed but unverified live), and the `workspace-write` run is unverified.
 
 ## Next — after the Founder's Phase 2 decision
 
-1. **One further approved clean run**, now that acceptance-agent output limits are 1 600 tokens and the structured-output ceiling is 2 000. Estimated < BND 0.02; no attempt has been made with these settings.
+1. **One further approved clean run** with the fixed review prompt (6 000 chars) and thinking-off deliverables. Estimated < BND 0.02; no attempt has been made with these settings.
 2. **Task board UI** for projects, queue, memory, messages and objective reports (endpoints already exist).
 3. **Jailed subprocess sandbox** for code execution: CPU / memory / wall-clock limits, no network.
 4. **Production specialist agents** — deliberately not enabled.
@@ -140,20 +163,20 @@ Pages: Models & Pricing · Rate Limit & Isolation · Token & Token Usage · JSON
 - `config/schedule.yaml → cn_public_holidays` is empty: Chinese holidays for 2026 are not verified yet. Empty list only makes cost estimates slightly pessimistic (safe direction).
 - Streaming: if the API returns no usage block, the ledger records `status='estimated_usage'` using the local estimator. That is marked, never presented as exact.
 - Repo is **public**. Local `main` is ahead of `origin/main` (`7d29802`) with the Phase 2 work; not pushed. `backend/.env` and the SQLite database are gitignored; no secrets are tracked.
-- **40 live paid requests exist:** Phase 1 + Step 6 (**BND 0.0007473851**), Step 9 (**25 calls, BND 0.0160533108**), Step 10 (**11 calls, BND 0.009720382**). Cumulative **BND 0.0265210779**; the production ledger still holds only the first four requests.
-- **The 2-request ceiling is per process.** Single-process Phase 1 is covered; a multi-worker deployment would need a shared limiter before it is safe.
+- **50 live paid requests exist:** Phase 1 + Step 6 (**BND 0.0007473851**), Step 9 (**25 calls, BND 0.0160533108**), Step 10 (**11 calls, BND 0.009720382**), Step 11 (**10 calls, BND 0.0133466223**). Cumulative **BND 0.0398677002**; the production ledger still holds only the first four requests.
+- **The 2-request ceiling is per process, and that is now enforced.** `app/runtime_lock.py` holds an OS file lock per data directory, so a second server cannot start against the same database. Multi-worker deployment remains unsupported.
 - **The UI does not restore history on reload.** Conversations persist in SQLite; the screen does not reload them. Cosmetic, but it is a real limitation.
 - **Audit chain limit, stated plainly:** `verify()` catches deletions and naive edits. Someone who drops the triggers *and* recomputes every hash leaves a self-consistent chain, and Phase 1 has no external anchor to catch that. A published head hash or an off-box copy would close it.
 - **Pre-existing rows in the live database:** four old user rows (ids 1, 3, 4, 5) predate the pre-flight fix. Only ids 3–5 are orphans — id 1 has an assistant reply. An earlier note called all four orphans; that was wrong by one. All four were left untouched, because rewriting history is what the audit log exists to prevent.
 - **Emergency stop is fail-safe but not fail-open-proof:** it is stored in the database, so it survives restarts. Clearing it requires a stated reason from an operator, which is audited.
-- **The orchestration engine's paid path is live-tested; acceptance content is not.** Step 9: 25 calls, `needs_revision`. Step 10: 11 calls, `needs_revision` because deliverable outputs were truncated at the acceptance agents' 800-token limit. The upstream-context and identifier fixes demonstrably worked (review confirmed FR/NFR mapping); the remaining defect is output length, addressed in configuration (agents now 1 600 tokens, planner/review 2 000) but **not yet exercised live**.
-- **Planner/reviewer cost undercount was real and is fixed.** Step 10's objective reported BND 0.00815598 against a true ledger of BND 0.009720382 because a structured-output repair call was invisible. Costs are now budget-ledger deltas; `spent_bnd == sum(ledger)` is covered by tests.
-- **`POST /api/orchestrator/run` and `POST /api/objectives` are synchronous.** The Step 10 objective held one HTTP request open for 58 s. Fine for a handful of tasks; long work needs a job queue in front of it.
+- **Live acceptance still has not passed.** Step 9/10/11 each ended `needs_revision`. Step 11's verdict was itself produced from 1 200-character excerpts, so it is not reliable evidence either way; inspection shows the requirements document is actually complete (FR-01…FR-10, NFR-01…NFR-05, assumptions, change log). The excerpt bug is fixed (6 000 chars) and deliverables now run with thinking off, but **no live run has exercised those changes**.
+- **Reasoning tokens are part of `max_tokens`.** A live task spent 2 800 reasoning + 2 800 completion and returned empty; it was correctly failed, not completed. Deliverable tasks now run thinking-off; the empty-output and `finish_reason=length` rules are tested.
+- **Planner/reviewer cost undercount was real and is fixed.** Costs are budget-ledger deltas; `spent_bnd == sum(ledger)` is covered by tests.
+- **`POST /api/orchestrator/run` and `POST /api/objectives` are synchronous.** Step 11 held one HTTP request open for 92 s. Fine for a handful of tasks; long work needs a job queue in front of it.
 - **Task executors are built at startup.** A newly added `agents/<name>/` directory needs a server restart; that is deliberate (no config re-read on the hot path).
-- **Worker, drain lock and the 2-request ceiling are per process.** One uvicorn worker is assumed; multi-worker needs shared locks.
 - **An objective interrupted by a process crash is not resumed as an objective.** Task rows and reservations recover on restart, but Atlas's review/report/finalisation does not resume automatically.
-- **Task cost can understate a failed attempt.** A paid call that fails after being charged lands in `cost_ledger` but not on the task row; the ledger is the money truth.
-- **The live acceptance ledger is not the production ledger.** This session could not write `%LOCALAPPDATA%\NexusAI`, so the live run used `data/live-step9/nexus.db` (gitignored). The DeepSeek account carries the real spend; the production monthly ledger still shows only the four Phase-1/Step-6 requests.
+- **Task cost can understate a failed attempt.** The ledger is the money truth; task rows now also carry the cost of empty/truncated attempts, but not every possible failure path.
+- **Test and production ledgers remain separate, but spending is capped.** `app/spend_guard.py` sums every recorded test ledger plus the production ledger (immutable fallback) and refuses any paid test call that would exceed `testing.cumulative_cap_bnd` (BND 0.10). The production monthly budget still governs the production database; live runs must be started with a lowered hard cap, and that requirement is documented rather than automated away.
 - **Messaging and memory are plaintext in SQLite.** Project boundaries are enforced in code, but there is no field-level encryption and no redaction of memory text before injection.
 - **Temporary live-run agents** live in `data/acceptance-agents/` and are loaded only through `NEXUS_AGENTS_DIR`. They are not in `agents/` and are never enabled by a normal startup; do not point `NEXUS_AGENTS_DIR` there in production.
 - **Sandbox equivalence is unverified.** The suite was run under `danger-full-access`; the `workspace-write` run is documented below but was not executed from this session.
@@ -264,7 +287,7 @@ Invoke-RestMethod http://127.0.0.1:8000/api/orchestrator/status
 >    owner/group-only rather than world-readable.
 >
 > `.pytest_tmp/` is gitignored. `test_test_environment.py` guards both the
-> shim and the project-local basetemp. Verified with `155 passed`; run from the
+> shim and the project-local basetemp. Verified with `163 passed`; run from the
 > project root as `<.venv>\Scripts\python.exe -m pytest backend`.
 >
 > **Sandbox check the Founder can run** (this session could not select
@@ -274,20 +297,25 @@ Invoke-RestMethod http://127.0.0.1:8000/api/orchestrator/status
 > repository files should be written. If it fails, the exact denied path is
 > the evidence to send back.
 
+**Spending guards.** A test run is any server started with `NEXUS_HARD_CAP_BND`
+set (it can only lower the configured cap). In that mode:
+`data/spend-registry.json` registers every run ledger and the production ledger,
+and a paid call is refused when its worst-case cost would exceed
+`config/budget.yaml → testing.cumulative_cap_bnd` (currently BND 0.10). A single
+process per data directory is enforced by `data/nexus.lock` (`runtime_lock.py`);
+a second server exits with a clear error.
+
 ## Cost spent so far
 
-**BND 0.0265210779** across 40 live DeepSeek Flash requests:
+**BND 0.0398677002** across 50 live DeepSeek Flash requests:
 
 - Phase 1: 446 in / 92 out, peak rate — **BND 0.0003152837**.
 - Step 6: 2,071 in / 385 out over three turns, off-peak — **BND 0.0004321014**.
-- Step 9 live acceptance (off-peak, cap BND 0.15): **25 calls, 25,086 in (9,344 cache hit / 15,742 miss), 16,741 out, 5,235 reasoning — BND 0.0160533108** (0.107× the cap).
-  - Attempt 1: 13 calls, BND 0.0076595733 — review-schema bug.
-  - Attempt 2: 2 calls, BND 0.0016020595 — plan JSON truncated at the chat output limit.
-  - Attempt 3 (completed): 10 calls, BND 0.006791678, 47.17 s.
-- **Step 10 clean attempt** (off-peak, cap BND 0.03): **11 calls, 20,314 in (6,912 cache hit / 13,402 miss), 9,163 out, 3,624 reasoning — BND 0.009720382** (32.4% of the cap).
-  - The objective's own response reported BND 0.00815598; the **ledger is authoritative** — the difference is a repaired review call the report used to miss. Fixed in code after the run.
+- Step 9 live acceptance (off-peak, cap BND 0.15): **25 calls, 25,086 in (9,344 cache hit / 15,742 miss), 16,741 out, 5,235 reasoning — BND 0.0160533108**.
+- **Step 10** (cap BND 0.03): **11 calls, 20,314 in (6,912 hit / 13,402 miss), 9,163 out, 3,624 reasoning — BND 0.009720382**.
+- **Step 11** (cap BND 0.03): **10 calls, 16,881 in (3,584 hit / 13,297 miss), 13,887 out, 6,909 reasoning — BND 0.0133466223**.
 
-Reasoning tokens are already inside completion tokens and are never double-billed. Every other test mocks the HTTP layer; documentation pages were fetched free. Step 8 added no paid calls. Step 9/10 spend is real on the DeepSeek account; it is recorded in the run-scoped ledgers `data/live-step9/nexus.db` and `data/live-step10/nexus.db` (both gitignored), **not** in the production ledger — this session cannot write `%LOCALAPPDATA%\NexusAI`.
+Reasoning tokens are already inside completion tokens and are never double-billed. Every other test mocks the HTTP layer. Live spend is real on the DeepSeek account; it is recorded in the run-scoped ledgers `data/live-step9|10|11/nexus.db` (gitignored) **and now also accounted for by the cumulative testing guard**, which reads those ledgers plus the production ledger. The production ledger itself still holds only the four early requests (**BND 0.0007473851**).
 
 ## Phase 1 gate status
 
@@ -322,8 +350,8 @@ Reasoning tokens are already inside completion tokens and are never double-bille
 | 7. Structured agent messaging | ✅ | `app/messaging.py`; full envelope, hop/token/per-task caps, loop rejection, audit; tests |
 | 8. Atlas CEO workflow | ✅ | `app/agents/planner.py`, `app/orchestrator/objectives.py`; validated plan → tasks → drains → review → repair → deliverables → report; live run executed |
 | 9. Two stub agents | ✅ | `backend/tests/fixtures/agents/stub_a|stub_b` (test-only); dependency order, two-agent execution, concurrency tested |
-| 10. HTTP surface | ✅ | tasks, projects, memory, messages, objectives, orchestrator/status; 155 tests |
-| 11. Live paid orchestration | ⚠️ ran, not passed | Step 9: 25 calls, `needs_revision`. Step 10: 11 calls, BND 0.009720382, `needs_revision` because outputs were truncated at the 800-token agent limit. No retry made |
+| 10. HTTP surface | ✅ | tasks, projects, memory, messages, objectives, orchestrator/status; 163 tests |
+| 11. Live paid orchestration | ❌ not passed | Step 9/10/11 all `needs_revision`. Step 11: 10 calls, BND 0.0133466223; one task failed empty (reasoning consumed budget), review was based on 1 200-char excerpts (bug fixed after). No retry made |
 | 12. Task board UI | ⏳ | endpoints exist; no screen yet |
 | 13. Jailed subprocess sandbox | ⏳ | not built (no Docker on this machine) |
 
@@ -331,32 +359,37 @@ Reasoning tokens are already inside completion tokens and are never double-bille
 
 | Gate requirement | Status | Evidence |
 |---|---|---|
-| Persistent task queue works | ✅ | migration 005, store, restart recovery, persisted rows |
+| Persistent task queue works | ✅ | migration 005/006, store, restart recovery, persisted rows |
 | Dependency management works | ✅ | gating, cascade cancel, cycle rejection, transitive upstream-context injection (tested) |
 | Automatic scheduling works | ✅ | scheduler + worker; idle tick makes no model call |
 | Restart recovery is verified | ✅ | tests: interrupted task requeued (attempt refunded), open reservation settled at estimate |
 | Shared project memory works | ✅ | project-scoped, ranked, bounded; injected into prompts; tested |
 | Structured agent messaging works | ✅ | envelope, hop/token budgets, loops refused, audited |
-| Atlas planning and delegation work | ✅ | live: plan (4 tasks, 2 agents, dependencies) → 7 completed tasks |
-| All automated tests pass | ✅ | **155 passed**, `pytest backend`, mocked HTTP, BND 0.00 |
-| Budget restrictions are enforced | ✅ | Step 10 cap 0.03 active; 11 calls spent 0.009720382; 0 open reservations; atomic worst-case reserve before every call |
-| One small live orchestration test succeeds | ❌ | Step 10 run ended `needs_attention`; Atlas verdict `needs_revision` (truncated deliverables). Planned fix is config-only (agents 1 600 tokens, planner/review 2 000) and unexercised |
-| Actual token usage and cost are recorded | ✅ | per-call ledgers `data/live-step9/nexus.db`, `data/live-step10/nexus.db`; cost undercount bug fixed and tested |
+| Atlas planning and delegation work | ✅ | live: 4 tasks over 2 agents, 7 tasks, dependencies, repairs |
+| All automated tests pass | ✅ | **163 passed**, `pytest backend`, mocked HTTP, BND 0.00 |
+| Budget restrictions are enforced | ✅ | per-run cap + cumulative testing guard (0.10); Step 11 spent 0.0133466223; 0 open reservations |
+| Single-process restriction enforced | ✅ | `runtime_lock.py` OS lock; second server refused (tested) |
+| One small live orchestration test succeeds | ❌ | Step 11 ended `needs_attention`; Atlas verdict `needs_revision`, itself derived from truncated review excerpts (fixed after, unverified live) |
+| Actual token usage and cost are recorded | ✅ | ledgers for Steps 9/10/11; repair-aware accounting fixed and tested |
 | Security limitations are disclosed | ✅ | Known issues / risks |
 | `workspace-write` sandbox verification | ⚠️ not run | session policy was `danger-full-access`; exact command documented for the Founder |
 
-**Phase 2 acceptance status: INCOMPLETE — not approved.** All engineering gates pass except the live content gate: the approved Step 10 attempt produced truncated deliverables at the acceptance agents' 800-token output limit, and Atlas correctly returned `needs_revision`. No retry was made. `workspace-write` remains unverified from this session. The configuration fix (1 600-token agents, 2 000-token planner/review) is in place but has not been exercised live.
+**Phase 2 acceptance status: INCOMPLETE — not approved.** Engineering gates pass, including per-task output budgets, `finish_reason` truncation rejection, empty-output rejection, single-process enforcement and the cumulative spend guard. The live gate still fails: Step 11 returned `needs_revision`, and the review that produced it read truncated excerpts (now fixed to 6 000 chars) — so neither a pass nor a trustworthy fail has been demonstrated under the fixed reviewer. No retry was made. `workspace-write` remains unverified.
 
 ### Limitations before vs. after Phase 2 approval
 
 **Must be resolved before approval**
 
-1. **Live outcome:** one approved clean run with the larger output limits in which deliverables are complete and Atlas's verdict is `pass` (or a verdict the Founder accepts with reasons). This is the only failing gate.
+1. **Live outcome:** one approved run with the corrected reviewer in which deliverables are complete and Atlas's verdict is `pass` (or a verdict the Founder accepts with reasons).
 2. **`workspace-write` verification:** run `pytest backend` in a workspace-write shell (instructions below) and send back any denied path.
 
-**Safely deferred to later phases** (disclosed, not silently marked complete)
+**Safe to defer with documented restrictions**
 
-- Synchronous objective API and crash recovery for objectives; per-process worker/locks/concurrency assumptions; plaintext memory and messages; audit log external anchoring; separation of run-scoped and production ledgers (environmental); task cost understating failed attempts (ledger is authoritative).
+- Synchronous objective API; no objective-level crash resume; single-process deployment (now enforced by the lock); plaintext memory and messages; task-row cost detail (ledger is authoritative); run-scoped ledgers with the cumulative testing cap.
+
+**Required before commercial release**
+
+- Audit log external anchoring; encryption/redaction for memory and messages; multi-process/HA deployment with shared locks and limiter; objective-level durable workflow (resume after crash); unification of operational and test ledgers into one accounting source.
 
 ## Missing or deferred (not part of the Phase 1 gate)
 
