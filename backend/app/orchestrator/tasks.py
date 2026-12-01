@@ -29,6 +29,7 @@ from app.errors import TaskNotFound, TaskStateError, TaskValidationError
 STATUSES = ("queued", "running", "completed", "failed", "cancelled")
 PRIORITIES = ("low", "normal", "high")
 COMPLEXITIES = ("routine", "standard", "hard")
+ARTIFACTS = ("requirements", "checklist", "matrix", "other")
 
 # SQL fragment: higher priority first, then oldest first, then id for stability.
 _ORDER = (
@@ -96,6 +97,7 @@ class TaskStore:
         deadline_at: datetime | str | None = None,
         review_round: int = 0,
         max_output_tokens: int | None = None,
+        artifact: str | None = None,
         created_by: str = "founder",
     ) -> dict[str, Any]:
         subject = (subject or "").strip()
@@ -113,6 +115,8 @@ class TaskStore:
             raise TaskValidationError("review_round must not be negative")
         if max_output_tokens is not None and not 1 <= int(max_output_tokens) <= 100_000:
             raise TaskValidationError("max_output_tokens must be between 1 and 100000")
+        if artifact is not None and artifact not in ARTIFACTS:
+            raise TaskValidationError(f"artifact must be one of {ARTIFACTS}")
 
         deps = list(dict.fromkeys(dependencies))
         task_id = str(uuid.uuid4())
@@ -153,8 +157,8 @@ class TaskStore:
                 "INSERT INTO tasks (id, parent_id, project_id, created_at, updated_at,"
                 " subject, description, assignee, status, priority, complexity, kind,"
                 " critical, attempts, max_attempts, created_by, scheduled_for,"
-                " deadline_at, review_round, max_output_tokens)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?)",
+                " deadline_at, review_round, max_output_tokens, artifact)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     task_id,
                     parent_id,
@@ -174,6 +178,7 @@ class TaskStore:
                     deadline,
                     review_round,
                     int(max_output_tokens) if max_output_tokens is not None else None,
+                    artifact,
                 ),
             )
             conn.executemany(

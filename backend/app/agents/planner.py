@@ -153,6 +153,29 @@ class AtlasPlanner:
         if len(set(ids)) != len(ids):
             raise PlanValidationError("the plan reuses a task id")
         known = set(ids)
+        artifact_counts: dict[str, int] = {}
+        for task in tasks:
+            artifact = task.get("artifact")
+            if artifact is not None:
+                if artifact not in ("requirements", "checklist", "matrix", "other"):
+                    raise PlanValidationError(
+                        f"task {task.get('id')} has an unknown artifact: {artifact}"
+                    )
+                artifact_counts[artifact] = artifact_counts.get(artifact, 0) + 1
+        for kind in ("requirements", "checklist", "matrix"):
+            if artifact_counts.get(kind, 0) > 1:
+                raise PlanValidationError(
+                    f"the plan declares more than one '{kind}' task; there must be "
+                    "exactly one canonical document of each kind"
+                )
+        if artifact_counts.get("checklist") and not artifact_counts.get("requirements"):
+            raise PlanValidationError("a checklist plan needs a requirements task")
+        if artifact_counts.get("matrix") and not (
+            artifact_counts.get("requirements") and artifact_counts.get("checklist")
+        ):
+            raise PlanValidationError(
+                "a matrix plan needs both a requirements task and a checklist task"
+            )
         for task in tasks:
             owner = str(task.get("owner") or "")
             if owner not in allowed:
@@ -304,6 +327,16 @@ class AtlasPlanner:
             "dependencies. Keep tasks small enough for one model call each.",
             "Do not assign work to 'founder'; anything needing the Founder must be an",
             "open question instead.",
+            "",
+            "When the objective needs documents, declare exactly one task with",
+            "artifact='requirements' (the single canonical requirements document),",
+            "exactly one with artifact='checklist', and exactly one with",
+            "artifact='matrix'. Do not split the requirements into drafts/finalise",
+            "steps and do not create two requirements documents. The checklist must",
+            "use the requirement IDs that the requirements task will deliver, and the",
+            "matrix must cite those requirement IDs and the checklist's test-case IDs.",
+            "Require every test case to be its own table row with a unique ID.",
+            "Other tasks may use artifact='other'.",
             "",
             "Return json only, matching this schema exactly:",
             schema,

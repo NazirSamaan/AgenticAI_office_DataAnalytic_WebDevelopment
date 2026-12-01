@@ -57,7 +57,12 @@
             "minItems": 1,
             "items": { "type": "string" }
           },
-          "priority": { "type": "string", "enum": ["low", "normal", "high", "critical"] }
+          "priority": { "type": "string", "enum": ["low", "normal", "high", "critical"] },
+          "artifact": {
+            "type": "string",
+            "enum": ["requirements", "checklist", "matrix", "other"],
+            "description": "What durable document this task produces. At most one task per artifact type; checklist depends on requirements, matrix depends on both."
+          }
         }
       }
     },

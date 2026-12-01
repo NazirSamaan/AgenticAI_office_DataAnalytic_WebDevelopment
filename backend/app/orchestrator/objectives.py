@@ -18,6 +18,7 @@ from typing import Any
 
 from app.agents.planner import AtlasPlanner
 from app.budget.ledger import BudgetEngine
+from app.consistency import validate_task_outputs
 from app.db.audit import AuditLog
 from app.errors import PlanValidationError
 from app.orchestrator.engine import Orchestrator
@@ -146,6 +147,8 @@ class ObjectiveService:
         repair_rounds = 0
         review_performed = False
         review_failed = False
+        validation = None
+        validation_failed = False
 
         while True:
             remaining = round(cap - spent, 10)
@@ -169,8 +172,33 @@ class ObjectiveService:
             ):
                 continue
 
-            # Everything that can run has run. Review once, then at most the
-            # configured number of correction rounds.
+            # Everything that can run has run. Deterministic consistency is
+            # checked BEFORE any paid review: inconsistent artifacts are
+            # reported to the Founder, not sent to a model for approval.
+            rows = [self.tasks.get(task_id) for task_id in all_task_ids]
+            validation = validate_task_outputs(
+                [row for row in rows if row is not None]
+            )
+            if validation is not None and not validation.valid:
+                validation_failed = True
+                self._audit(
+                    "objective.validation_failed",
+                    project_id,
+                    outcome="error",
+                    detail="; ".join(validation.issues)[:500],
+                    metadata=validation.as_dict(),
+                )
+                self.projects.add_memory(
+                    project_id,
+                    kind="issue",
+                    content="Local consistency validation failed: "
+                    + "; ".join(validation.issues)[:600],
+                    created_by="orchestrator",
+                    importance=5,
+                )
+                break
+
+            # Review once, then at most the configured number of corrections.
             try:
                 review_result = await self._review(
                     project_id, objective, all_task_ids, cap, spent
@@ -217,10 +245,14 @@ class ObjectiveService:
                 importance=4,
             )
 
-        report = self._report(objective, final_statuses, review, deliverables, spent)
+        report = self._report(
+            objective, final_statuses, review, deliverables, spent, validation
+        )
         approved = (
             completed
             and not review_failed
+            and not validation_failed
+            and (validation is None or validation.valid)
             and (review is None or review.get("verdict") == "pass")
         )
         if approved:
@@ -257,6 +289,7 @@ class ObjectiveService:
             "tasks": [self.tasks.get(task_id) for task_id in all_task_ids],
             "review": review,
             "reviewer": reviewer,
+            "validation": validation.as_dict() if validation is not None else None,
             "report": report,
             "status": status,
             "spent_bnd": round(spent, 8),
@@ -303,6 +336,7 @@ class ObjectiveService:
                 project_id=project_id,
                 scheduled_for=scheduled,
                 max_output_tokens=self.plan_task_max_tokens,
+                artifact=task.get("artifact") or None,
                 created_by=created_by,
             )
             mapping[str(task["id"])] = created["id"]
@@ -315,7 +349,45 @@ class ObjectiveService:
                 created_by="atlas",
                 importance=2,
             )
+        self._enforce_artifact_order(project_id, plan, mapping)
         return mapping
+
+    def _enforce_artifact_order(
+        self, project_id: str, plan: dict[str, Any], mapping: dict[str, str]
+    ) -> None:
+        """Force requirements -> checklist -> matrix regardless of the plan.
+
+        A model can forget a dependency edge; the orchestrator cannot rely on
+        that. The edges are added to the durable queue, so execution order is
+        enforced by the store, not by prompt wording.
+        """
+        by_kind = {
+            str(task.get("artifact")): mapping[str(task["id"])]
+            for task in plan["tasks"]
+            if task.get("artifact") in ("requirements", "checklist", "matrix")
+        }
+        requirements = by_kind.get("requirements")
+        checklist = by_kind.get("checklist")
+        matrix = by_kind.get("matrix")
+        if requirements and checklist:
+            self.tasks.add_dependency(checklist, requirements)
+        if requirements and matrix:
+            self.tasks.add_dependency(matrix, requirements)
+        if checklist and matrix:
+            self.tasks.add_dependency(matrix, checklist)
+        if by_kind:
+            self.projects.add_memory(
+                project_id,
+                kind="decision",
+                content=(
+                    "Artifact order enforced: "
+                    f"requirements={requirements is not None}, "
+                    f"checklist={checklist is not None}, "
+                    f"matrix={matrix is not None}"
+                ),
+                created_by="orchestrator",
+                importance=3,
+            )
 
     @staticmethod
     def _ordered(plan: dict[str, Any]) -> list[dict[str, Any]]:
@@ -425,6 +497,7 @@ class ObjectiveService:
         review: dict[str, Any] | None,
         deliverables: list[str],
         spent: float,
+        validation: Any = None,
     ) -> str:
         counts: dict[str, int] = {}
         for status in statuses.values():
@@ -435,8 +508,18 @@ class ObjectiveService:
             + ", ".join(f"{key}={value}" for key, value in sorted(counts.items())),
             f"Spent: BND {spent:.8f}",
         ]
+        if validation is not None:
+            state = "pass" if validation.valid else "FAIL"
+            parts.append(
+                f"Local consistency: {state} — {validation.as_dict().get('coverage')} "
+                "requirements covered"
+            )
+            if validation.issues:
+                parts.append("Consistency issues: " + "; ".join(validation.issues))
         if review is not None:
             parts.append(f"Atlas review: {review.get('verdict')} — {review.get('summary', '')}")
+        elif validation is not None and not validation.valid:
+            parts.append("Atlas review: not performed (local consistency failed)")
         else:
             parts.append("Atlas review: not performed (budget or queue stopped first)")
         if deliverables:

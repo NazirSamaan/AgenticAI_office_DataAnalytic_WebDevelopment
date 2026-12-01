@@ -55,7 +55,7 @@ from app.orchestrator.engine import Orchestrator
 from app.orchestrator.objectives import ObjectiveService
 from app.orchestrator.registry import AgentRegistry
 from app.orchestrator.reviewer import DeliverableReviewer
-from app.orchestrator.runner import TaskOutcome
+from app.orchestrator.runner import AgentTaskRunner, TaskOutcome
 from app.orchestrator.tasks import TaskStore
 from app.orchestrator.worker import OrchestrationWorker
 from app.projects import ProjectStore
@@ -1634,3 +1634,247 @@ async def test_reviewer_budget_reservation_blocks_over_cap(
 
     assert result["verdict"] == "needs_revision"
     assert result["evidence"]["complete"] is False
+
+
+# --------------------------------------------------------------------------- #
+# Step 14: single source of truth and deterministic consistency
+# --------------------------------------------------------------------------- #
+REQUIREMENTS_DOC = """## Requirements
+
+| ID | Requirement |
+|---|---|
+| FR-01 | Show current and historical kWh |
+| FR-02 | Show cost for the selected period |
+
+## Out of scope
+- billing
+"""
+
+CHECKLIST_DOC = """## QA checklist
+
+| ID | Req | Check |
+|---|---|---|
+| QA-01 | FR-01 | Compare displayed kWh with the meter |
+| QA-02 | FR-02 | Verify cost equals kWh times the tariff |
+"""
+
+MATRIX_DOC = """## Traceability
+
+| Req | Requirement | Test |
+|---|---|---|
+| FR-01 | Show current and historical kWh | QA-01 |
+| FR-02 | Show cost for the selected period | QA-02 |
+"""
+
+PLAN_ARTIFACTS: dict[str, Any] = {
+    "objective": "requirements + checklist + matrix",
+    "summary": "Three consistent documents from one canonical requirements set.",
+    "tasks": [
+        {
+            "id": "T1",
+            "title": "Requirements",
+            "owner": "stub_a",
+            "rationale": "Single source of truth.",
+            "depends_on": [],
+            "acceptance_criteria": ["defines stable requirement IDs"],
+            "priority": "normal",
+            "artifact": "requirements",
+        },
+        {
+            "id": "T2",
+            "title": "Checklist",
+            "owner": "stub_b",
+            "rationale": "Tests the requirement IDs.",
+            "depends_on": [],
+            "acceptance_criteria": ["every row cites a delivered requirement ID"],
+            "priority": "normal",
+            "artifact": "checklist",
+        },
+        {
+            "id": "T3",
+            "title": "Matrix",
+            "owner": "stub_b",
+            "rationale": "Traces requirements to real test cases.",
+            "depends_on": [],
+            "acceptance_criteria": ["cites only real requirement and test IDs"],
+            "priority": "normal",
+            "artifact": "matrix",
+        },
+    ],
+    "confidence": 0.9,
+    "assumptions": [],
+    "open_questions": [],
+    "estimated_cost_bnd": 0.01,
+}
+
+
+def artifact_set(requirements: str, checklist: str, matrix: str):
+    from app.consistency import validate_artifacts
+
+    return validate_artifacts(
+        {"requirements": requirements, "checklist": checklist, "matrix": matrix}
+    )
+
+
+def test_consistency_accepts_a_consistent_artifact_set() -> None:
+    report = artifact_set(REQUIREMENTS_DOC, CHECKLIST_DOC, MATRIX_DOC)
+    assert report.valid is True, report.issues
+    assert report.requirements == ["FR-01", "FR-02"]
+    assert report.test_cases == ["QA-01", "QA-02"]
+    assert report.covered == ["FR-01", "FR-02"]
+    assert report.as_dict()["coverage"] == "2/2"
+
+
+def test_consistency_rejects_invented_and_duplicate_ids() -> None:
+    invented = artifact_set(
+        REQUIREMENTS_DOC,
+        CHECKLIST_DOC.replace("FR-02", "FR-99"),
+        MATRIX_DOC,
+    )
+    assert invented.valid is False
+    assert any("FR-99" in issue for issue in invented.issues)
+
+    duplicate = REQUIREMENTS_DOC.replace(
+        "| FR-02 | Show cost for the selected period |",
+        "| FR-01 | Show cost for the selected period |",
+    )
+    duplicated = artifact_set(duplicate, CHECKLIST_DOC, MATRIX_DOC)
+    assert duplicated.valid is False
+    assert any("duplicate requirement" in issue for issue in duplicated.issues)
+
+
+def test_consistency_detects_missing_coverage_and_truncation() -> None:
+    partial = artifact_set(
+        REQUIREMENTS_DOC,
+        CHECKLIST_DOC.replace(
+            "| QA-02 | FR-02 | Verify cost equals kWh times the tariff |\n", ""
+        ),
+        MATRIX_DOC,
+    )
+    assert partial.valid is False
+    assert any("no test case" in issue for issue in partial.issues)
+
+    truncated = artifact_set(REQUIREMENTS_DOC, CHECKLIST_DOC, MATRIX_DOC + "\n| FR-01 | cut")
+    assert truncated.valid is False
+    assert any("truncated" in issue for issue in truncated.issues)
+    assert any("matrix row" in issue for issue in truncated.issues)
+
+
+def test_matrix_must_cite_delivered_test_ids() -> None:
+    report = artifact_set(
+        REQUIREMENTS_DOC,
+        CHECKLIST_DOC,
+        MATRIX_DOC.replace("QA-02", "QA-99"),
+    )
+    assert report.valid is False
+    assert any("QA-99" in issue for issue in report.issues)
+
+
+async def test_plan_rejects_duplicate_artifact_roles(db_path: Path) -> None:
+    scripted = ScriptedLLM()
+    stack = build_stack(db_path, handler=scripted.handler)
+    plan = json.loads(json.dumps(PLAN_ARTIFACTS))
+    plan["tasks"][1] = json.loads(json.dumps(plan["tasks"][0]))
+    plan["tasks"][1]["id"] = "T9"
+    with pytest.raises(PlanValidationError):
+        stack.planner.validate_plan(plan, allowed_agents=["stub_a", "stub_b"])
+    await stack.aclose()
+
+
+async def test_objective_enforces_artifact_order_and_canonical_ids(
+    db_path: Path,
+) -> None:
+    prompts: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content)
+        text = "\n".join(
+            str(message.get("content") or "")
+            for message in payload.get("messages") or []
+            if message.get("role") == "user"
+        )
+        if "Return json only, matching this schema" in text:
+            return httpx.Response(200, json=completion(json.dumps(PLAN_ARTIFACTS)))
+        if "Review the delivered work" in text or "You are reviewing files" in text:
+            return httpx.Response(200, json=completion(json.dumps(REVIEW_PASS)))
+        if "Delegated task: Requirements" in text:
+            prompts.append(text)
+            return httpx.Response(200, json=completion(REQUIREMENTS_DOC))
+        if "Delegated task: Checklist" in text:
+            prompts.append(text)
+            return httpx.Response(200, json=completion(CHECKLIST_DOC))
+        if "Delegated task: Matrix" in text:
+            prompts.append(text)
+            return httpx.Response(200, json=completion(MATRIX_DOC))
+        return httpx.Response(200, json=completion("unexpected"))
+
+    stack = build_stack(db_path, handler=handler)
+    result = await stack.objectives.submit(
+        "requirements checklist matrix", max_cost_bnd=0.05, urgent=True
+    )
+    await stack.aclose()
+
+    assert result["status"] == "completed"
+    assert result["validation"]["valid"] is True
+    assert result["validation"]["coverage"] == "2/2"
+    assert result["review"]["verdict"] == "pass"
+
+    by_kind = {
+        task["artifact"]: task
+        for task in result["tasks"]
+        if task["artifact"] in ("requirements", "checklist", "matrix")
+    }
+    assert by_kind["requirements"]["id"] in by_kind["checklist"]["dependencies"]
+    assert by_kind["requirements"]["id"] in by_kind["matrix"]["dependencies"]
+    assert by_kind["checklist"]["id"] in by_kind["matrix"]["dependencies"]
+
+    checklist_prompt = next(p for p in prompts if "Delegated task: Checklist" in p)
+    matrix_prompt = next(p for p in prompts if "Delegated task: Matrix" in p)
+    assert "CANONICAL REQUIREMENT IDs" in checklist_prompt
+    assert "FR-01" in checklist_prompt and "FR-02" in checklist_prompt
+    assert "CANONICAL REQUIREMENT IDs" in matrix_prompt
+    assert "Show current and historical kWh" in matrix_prompt
+
+
+async def test_inconsistent_artifacts_skip_the_paid_review(db_path: Path) -> None:
+    review_calls = {"count": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content)
+        text = "\n".join(
+            str(message.get("content") or "")
+            for message in payload.get("messages") or []
+            if message.get("role") == "user"
+        )
+        if "Return json only, matching this schema" in text:
+            return httpx.Response(200, json=completion(json.dumps(PLAN_ARTIFACTS)))
+        if "Review the delivered work" in text or "You are reviewing files" in text:
+            review_calls["count"] += 1
+            return httpx.Response(200, json=completion(json.dumps(REVIEW_PASS)))
+        if "Delegated task: Requirements" in text:
+            return httpx.Response(200, json=completion(REQUIREMENTS_DOC))
+        if "Delegated task: Checklist" in text:
+            return httpx.Response(
+                200, json=completion(CHECKLIST_DOC.replace("FR-02", "FR-99"))
+            )
+        if "Delegated task: Matrix" in text:
+            return httpx.Response(200, json=completion(MATRIX_DOC))
+        return httpx.Response(200, json=completion("unexpected"))
+
+    stack = build_stack(db_path, handler=handler)
+    result = await stack.objectives.submit(
+        "requirements checklist matrix", max_cost_bnd=0.05, urgent=True
+    )
+    await stack.aclose()
+
+    assert result["status"] == "needs_attention"
+    assert result["validation"]["valid"] is False
+    assert any("FR-99" in issue for issue in result["validation"]["issues"])
+    assert result["review"] is None
+    assert review_calls["count"] == 0, "no paid review on inconsistent artifacts"
+
+
+def test_runner_prompt_requires_test_case_table_rows() -> None:
+    prompt = AgentTaskRunner._prompt({"subject": "checklist", "description": ""})
+    assert "own table row" in prompt
+    assert "never define an ID only in prose" in prompt

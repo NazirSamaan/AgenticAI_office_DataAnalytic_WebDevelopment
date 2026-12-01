@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from typing import Any, Mapping, Protocol, runtime_checkable
 
 from app.agents.profile import AgentProfile
+from app.consistency import requirement_definitions
 from app.llm.client import LLMService
 from app.llm.router import ModelRouter
 from app.orchestrator.tasks import TaskStore
@@ -127,25 +128,37 @@ class AgentTaskRunner:
 
         blocks: list[str] = []
         used = 0
+        canonical_ids: list[str] = []
         for upstream in ordered:
             if not upstream.get("output"):
                 continue
             text = " ".join(str(upstream["output"]).split())
-            snippet = text[:3000]
-            header = f"### Upstream task: {upstream['subject']} ({upstream['status']})"
+            snippet = text[:8000]
+            artifact = upstream.get("artifact") or "other"
+            if artifact == "requirements":
+                canonical_ids = requirement_definitions(str(upstream["output"]))
+            header = (
+                f"### Upstream task: {upstream['subject']} "
+                f"(artifact={artifact}, status={upstream['status']})"
+            )
             block = f"{header}\n{snippet}"
-            if used + len(block) > 6000:
+            if used + len(block) > 16000:
                 break
             blocks.append(block)
             used += len(block)
         if not blocks:
             return ""
-        return (
+        prefix = (
             "## Upstream work you depend on (bounded)\n"
             "Reuse any identifier codes (for example FR-01, NFR-02) from these "
-            "deliverables exactly; never invent a replacement set.\n\n"
-            + "\n\n".join(blocks)
+            "deliverables exactly; never invent a replacement set.\n"
         )
+        if canonical_ids:
+            prefix += (
+                "CANONICAL REQUIREMENT IDs from the delivered requirements document "
+                "(use only these): " + ", ".join(canonical_ids) + "\n"
+            )
+        return prefix + "\n\n" + "\n\n".join(blocks)
 
     def _system_prompt(self, task: Mapping[str, Any]) -> str:
         base = self.profile.build_system_prompt()
@@ -176,6 +189,8 @@ class AgentTaskRunner:
                 "",
                 "Return the finished work product itself, not a plan for it.",
                 "If the task refers to identifiers from an upstream deliverable, use them verbatim.",
+                "If you define test cases or requirements, give every one its own unique ID.",
+                "Every test case must be its own table row; never define an ID only in prose.",
                 "If the task cannot be done within your authority, say so plainly and name what is missing.",
             ]
         )
