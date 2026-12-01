@@ -105,7 +105,7 @@ Pages: Models & Pricing · Rate Limit & Isolation · Token & Token Usage · JSON
 - **Docker absent** → code execution (Phase 2+) must use a jailed subprocess with CPU/memory/time limits and no network. Stated plainly, not simulated.
 - `config/schedule.yaml → cn_public_holidays` is empty: Chinese holidays for 2026 are not verified yet. Empty list only makes cost estimates slightly pessimistic (safe direction).
 - Streaming: if the API returns no usage block, the ledger records `status='estimated_usage'` using the local estimator. That is marked, never presented as exact.
-- Repo is **public**. Phase 1 is on `main` through `a205223`; the Step 7 report edit is one local commit on top and awaits a push decision. `backend/.env` and the SQLite database are gitignored; no secrets are tracked.
+- Repo is **public**. `main` is two local commits ahead of `origin/main` (`7d29802`) with Phase 2 Step 1, not pushed. `backend/.env` and the SQLite database are gitignored; no secrets are tracked.
 - **Four** live paid requests exist: the Phase-1 turn plus the three Step 6 turns, **BND 0.0007473851** in total. No other paid traffic.
 - **The 2-request ceiling is per process.** Single-process Phase 1 is covered; a multi-worker deployment would need a shared limiter before it is safe.
 - **The UI does not restore history on reload.** Conversations persist in SQLite; the screen does not reload them. Cosmetic, but it is a real limitation.
@@ -208,7 +208,7 @@ Reasoning tokens: 0 in all four requests, so nothing to double-bill. Every other
 | Global emergency stop + per-agent pause, enforced before any spend | ✅ | `app/control.py`; guard in `check_can_pay`/`_reserve`; `test_controls.py`; browser check |
 | One real tiny live Flash conversation | ✅ | Step 6: 3 turns, 2,071 in / 385 out, USD 0.00033468, 2.2% of the BND 0.02 cap |
 | Secrets never printed, logged, committed or requested in chat | ✅ | scans (71 blobs, zero credential shapes); `.env` gitignored; `git ls-files` clean; key never leaves the server |
-| Repo stays public with no privacy change | ✅ | public `AgenticAI_office_DataAnalytic_WebDevelopment`; remote `main` = `a205223` |
+| Repo stays public with no privacy change | ✅ | public `AgenticAI_office_DataAnalytic_WebDevelopment`; `origin/main` = `7d29802`, local `main` ahead with Phase 2 Step 1 (unpushed) |
 | Tests use mocked HTTP; live calls only when sanctioned | ✅ | 93 tests, all `MockTransport`; live runs were explicitly approved |
 | PROJECT_STATE.md kept current | ✅ | this file, updated at every step |
 
