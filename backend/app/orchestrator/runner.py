@@ -14,6 +14,8 @@ from typing import Any, Mapping, Protocol, runtime_checkable
 from app.agents.profile import AgentProfile
 from app.llm.client import LLMService
 from app.llm.router import ModelRouter
+from app.orchestrator.tasks import TaskStore
+from app.projects import ProjectStore
 
 
 @dataclass(frozen=True)
@@ -44,10 +46,16 @@ class AgentTaskRunner:
         profile: AgentProfile,
         llm: LLMService,
         router: ModelRouter,
+        projects: ProjectStore | None = None,
+        tasks: TaskStore | None = None,
+        memory_chars: int = 1500,
     ) -> None:
         self.profile = profile
         self.llm = llm
         self.router = router
+        self.projects = projects
+        self.tasks = tasks
+        self.memory_chars = memory_chars
         self.agent = profile.name
 
     async def run(self, task: Mapping[str, Any]) -> TaskOutcome:
@@ -57,9 +65,12 @@ class AgentTaskRunner:
             critical=bool(task.get("critical")),
         )
         messages = [
-            {"role": "system", "content": self.profile.build_system_prompt()},
+            {"role": "system", "content": self._system_prompt(task)},
             {"role": "user", "content": self._prompt(task)},
         ]
+        upstream = self._upstream(task)
+        if upstream:
+            messages[1]["content"] = f"{messages[1]['content']}\n\n{upstream}"
         response = await self.llm.complete(
             agent=self.profile.name,
             messages=messages,
@@ -80,6 +91,51 @@ class AgentTaskRunner:
             model=response.model,
             routing_reason=decision.reason,
         )
+
+    def _upstream(self, task: Mapping[str, Any]) -> str:
+        """Outputs of the tasks this one depends on, bounded for the prompt.
+
+        Shared memory keeps a short snippet of every outcome; a dependent task
+        also needs the actual upstream deliverable to work from. Both are
+        capped so this cannot become an unbounded token sink.
+        """
+        if self.tasks is None:
+            return ""
+        dependencies = [str(item) for item in task.get("dependencies") or []]
+        if not dependencies:
+            return ""
+        blocks: list[str] = []
+        used = 0
+        for task_id in dependencies:
+            upstream = self.tasks.get(task_id)
+            if not upstream or not upstream.get("output"):
+                continue
+            text = " ".join(str(upstream["output"]).split())
+            snippet = text[:800]
+            header = f"### Upstream task: {upstream['subject']} ({upstream['status']})"
+            block = f"{header}\n{snippet}"
+            if used + len(block) > 2400:
+                break
+            blocks.append(block)
+            used += len(block)
+        if not blocks:
+            return ""
+        return "## Upstream work you depend on (bounded)\n" + "\n\n".join(blocks)
+
+    def _system_prompt(self, task: Mapping[str, Any]) -> str:
+        base = self.profile.build_system_prompt()
+        project_id = task.get("project_id")
+        if not project_id or self.projects is None:
+            return base
+        # Only relevant, bounded memory is injected; the task text is the query.
+        context = self.projects.context(
+            str(project_id),
+            f"{task.get('subject', '')} {task.get('description', '')}",
+            max_chars=self.memory_chars,
+        )
+        if not context:
+            return base
+        return f"{base}\n\n## Shared project memory (bounded)\n{context}"
 
     @staticmethod
     def _prompt(task: Mapping[str, Any]) -> str:

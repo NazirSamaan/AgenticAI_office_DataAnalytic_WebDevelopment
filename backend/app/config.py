@@ -190,6 +190,31 @@ class OrchestratorSettings(BaseModel):
     task_timeout_seconds: float = Field(default=180.0, gt=0)
     max_tasks_per_run: int = Field(default=20, ge=1, le=200)
     default_assignee: str = "atlas"
+    worker_enabled: bool = True
+    worker_tick_seconds: float = Field(default=20.0, ge=1.0)
+    max_plan_tasks: int = Field(default=8, ge=1, le=20)
+    max_review_rounds: int = Field(default=1, ge=0, le=2)
+    planner_max_tokens: int = Field(default=1600, ge=200)
+    max_objective_cost_bnd: float = Field(default=1.0, gt=0)
+
+
+class MessagingSettings(BaseModel):
+    max_hops: int = Field(default=4, ge=0, le=10)
+    max_messages_per_task: int = Field(default=20, ge=1, le=200)
+    max_message_tokens: int = Field(default=20000, ge=1)
+    max_payload_chars: int = Field(default=4000, ge=1)
+
+
+class MemorySettings(BaseModel):
+    max_injected_chars: int = Field(default=1500, ge=100)
+    max_content_chars: int = Field(default=4000, ge=100)
+    max_entries: int = Field(default=500, ge=10)
+
+
+class OrchestrationConfig(BaseModel):
+    orchestrator: OrchestratorSettings = Field(default_factory=OrchestratorSettings)
+    messaging: MessagingSettings = Field(default_factory=MessagingSettings)
+    memory: MemorySettings = Field(default_factory=MemorySettings)
 
 
 # --------------------------------------------------------------------------- #
@@ -242,8 +267,21 @@ def load_schedule() -> ScheduleConfig:
 
 
 @lru_cache(maxsize=1)
-def load_orchestrator() -> OrchestratorSettings:
-    section = _load_yaml("orchestrator.yaml").get("orchestrator")
+def load_orchestration() -> OrchestrationConfig:
+    raw = _load_yaml("orchestrator.yaml")
+    section = raw.get("orchestrator")
     if not isinstance(section, dict):
         raise ConfigError("config/orchestrator.yaml must contain an 'orchestrator:' mapping")
-    return OrchestratorSettings.model_validate(section)
+    return OrchestrationConfig.model_validate(
+        {
+            "orchestrator": section,
+            "messaging": raw.get("messaging") or {},
+            "memory": raw.get("memory") or {},
+        }
+    )
+
+
+@lru_cache(maxsize=1)
+def load_orchestrator() -> OrchestratorSettings:
+    """Backwards-compatible access to the engine settings only."""
+    return load_orchestration().orchestrator

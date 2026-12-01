@@ -36,9 +36,12 @@ _ORDER = (
     " t.created_at, t.id"
 )
 
-# A task is runnable when it is queued and no dependency is unfinished.
+# A task is runnable when it is queued, its earliest start has arrived, and no
+# dependency is unfinished. `:now` is an ISO-8601 UTC string.
 _READY = (
-    "t.status = 'queued' AND NOT EXISTS ("
+    "t.status = 'queued'"
+    " AND (t.scheduled_for IS NULL OR t.scheduled_for <= :now)"
+    " AND NOT EXISTS ("
     " SELECT 1 FROM task_dependencies d"
     " JOIN tasks p ON p.id = d.depends_on"
     " WHERE d.task_id = t.id AND p.status <> 'completed')"
@@ -47,6 +50,16 @@ _READY = (
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def _stamp(value: datetime | str | None) -> str | None:
+    """Normalise a timestamp to an ISO-8601 UTC string for storage."""
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        instant = value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+        return instant.astimezone(timezone.utc).isoformat(timespec="seconds")
+    return str(value)
 
 
 def _clamp_attempts(value: int) -> int:
@@ -78,6 +91,10 @@ class TaskStore:
         critical: bool = False,
         max_attempts: int = 2,
         parent_id: str | None = None,
+        project_id: str | None = None,
+        scheduled_for: datetime | str | None = None,
+        deadline_at: datetime | str | None = None,
+        review_round: int = 0,
         created_by: str = "founder",
     ) -> dict[str, Any]:
         subject = (subject or "").strip()
@@ -91,12 +108,24 @@ class TaskStore:
         if complexity not in COMPLEXITIES:
             raise TaskValidationError(f"complexity must be one of {COMPLEXITIES}")
         max_attempts = _clamp_attempts(max_attempts)
+        if review_round < 0:
+            raise TaskValidationError("review_round must not be negative")
 
         deps = list(dict.fromkeys(dependencies))
         task_id = str(uuid.uuid4())
         now = _now()
+        scheduled = _stamp(scheduled_for)
+        deadline = _stamp(deadline_at)
+        if deadline is not None and deadline <= now:
+            raise TaskValidationError("deadline_at must be in the future")
 
         with closing(self._connect()) as conn, write_tx(conn):
+            if project_id is not None:
+                project = conn.execute(
+                    "SELECT 1 FROM projects WHERE id = ?", (project_id,)
+                ).fetchone()
+                if project is None:
+                    raise TaskValidationError(f"unknown project: {project_id}")
             if deps:
                 placeholders = ",".join("?" for _ in deps)
                 found = {
@@ -118,13 +147,15 @@ class TaskStore:
                     raise TaskValidationError(f"unknown parent task: {parent_id}")
 
             conn.execute(
-                "INSERT INTO tasks (id, parent_id, created_at, updated_at, subject,"
-                " description, assignee, status, priority, complexity, kind,"
-                " critical, attempts, max_attempts, created_by)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, 0, ?, ?)",
+                "INSERT INTO tasks (id, parent_id, project_id, created_at, updated_at,"
+                " subject, description, assignee, status, priority, complexity, kind,"
+                " critical, attempts, max_attempts, created_by, scheduled_for,"
+                " deadline_at, review_round)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)",
                 (
                     task_id,
                     parent_id,
+                    project_id,
                     now,
                     now,
                     subject,
@@ -136,6 +167,9 @@ class TaskStore:
                     int(critical),
                     max_attempts,
                     created_by,
+                    scheduled,
+                    deadline,
+                    review_round,
                 ),
             )
             conn.executemany(
@@ -156,6 +190,7 @@ class TaskStore:
         *,
         status: str | None = None,
         assignee: str | None = None,
+        project_id: str | None = None,
         limit: int = 50,
     ) -> list[dict[str, Any]]:
         sql = "SELECT t.* FROM tasks t"
@@ -167,6 +202,9 @@ class TaskStore:
         if assignee:
             clauses.append("t.assignee = ?")
             params.append(assignee)
+        if project_id:
+            clauses.append("t.project_id = ?")
+            params.append(project_id)
         if clauses:
             sql += " WHERE " + " AND ".join(clauses)
         sql += " ORDER BY t.created_at DESC, t.id DESC LIMIT ?"
@@ -186,7 +224,8 @@ class TaskStore:
             }
             ready = int(
                 conn.execute(
-                    f"SELECT COUNT(*) FROM tasks t WHERE {_READY}"
+                    f"SELECT COUNT(*) FROM tasks t WHERE {_READY}",
+                    {"now": _now()},
                 ).fetchone()[0]
             )
             total = int(conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0])
@@ -202,10 +241,14 @@ class TaskStore:
         """Atomically take the highest-priority ready task, if any."""
         excluded = [agent for agent in exclude_agents if agent]
         sql = f"SELECT t.id FROM tasks t WHERE {_READY}"
-        params: list[Any] = []
+        params: dict[str, Any] = {"now": _now()}
         if excluded:
-            sql += " AND t.assignee NOT IN (" + ",".join("?" for _ in excluded) + ")"
-            params.extend(excluded)
+            names = []
+            for index, agent in enumerate(excluded):
+                key = f"agent{index}"
+                names.append(f":{key}")
+                params[key] = agent
+            sql += " AND t.assignee NOT IN (" + ",".join(names) + ")"
         sql += f" ORDER BY {_ORDER} LIMIT 1"
 
         with closing(self._connect()) as conn, write_tx(conn):
@@ -372,6 +415,137 @@ class TaskStore:
             )
         return cancelled
 
+    # ------------------------------------------------------------------ #
+    # scheduling, dependencies and restart recovery
+    # ------------------------------------------------------------------ #
+    def add_dependency(self, task_id: str, depends_on: str) -> dict[str, Any]:
+        """Add one prerequisite edge, refusing anything that closes a cycle."""
+        if task_id == depends_on:
+            raise TaskValidationError("a task cannot depend on itself")
+
+        with closing(self._connect()) as conn, write_tx(conn):
+            task = self._require(conn, task_id)
+            dependency = self._require(conn, depends_on)
+            if task["status"] != "queued":
+                raise TaskStateError(
+                    f"task {task_id} is {task['status']}; dependencies can only "
+                    "change while it is queued"
+                )
+            if dependency["status"] in ("failed", "cancelled"):
+                raise TaskStateError(
+                    f"cannot depend on {depends_on}: it is {dependency['status']} "
+                    "and can never complete"
+                )
+            if dependency["status"] == "completed":
+                pass  # harmless: the edge never blocks
+
+            # Adding task -> depends_on closes a cycle exactly when task_id is
+            # already reachable by walking depends_on's own prerequisites.
+            stack = [depends_on]
+            seen: set[str] = set()
+            while stack:
+                current = stack.pop()
+                if current == task_id:
+                    raise TaskValidationError(
+                        f"dependency cycle: {task_id} would depend on itself "
+                        f"through {depends_on}"
+                    )
+                if current in seen:
+                    continue
+                seen.add(current)
+                stack.extend(
+                    row["depends_on"]
+                    for row in conn.execute(
+                        "SELECT depends_on FROM task_dependencies WHERE task_id = ?",
+                        (current,),
+                    )
+                )
+
+            conn.execute(
+                "INSERT OR IGNORE INTO task_dependencies (task_id, depends_on)"
+                " VALUES (?, ?)",
+                (task_id, depends_on),
+            )
+            conn.execute(
+                "UPDATE tasks SET updated_at = ? WHERE id = ?", (_now(), task_id)
+            )
+            return self._decorate(conn, self._require(conn, task_id))
+
+    def reschedule(
+        self,
+        task_id: str,
+        *,
+        scheduled_for: datetime | str | None = None,
+        deadline_at: datetime | str | None = None,
+    ) -> dict[str, Any]:
+        """Replace the scheduled start and deadline (None clears either)."""
+        scheduled = _stamp(scheduled_for)
+        deadline = _stamp(deadline_at)
+        if deadline is not None and deadline <= _now():
+            raise TaskValidationError("deadline_at must be in the future")
+        with closing(self._connect()) as conn, write_tx(conn):
+            task = self._require(conn, task_id)
+            if task["status"] != "queued":
+                raise TaskStateError(
+                    f"task {task_id} is {task['status']}; only queued tasks can be rescheduled"
+                )
+            conn.execute(
+                "UPDATE tasks SET scheduled_for = ?, deadline_at = ?, updated_at = ?"
+                " WHERE id = ?",
+                (scheduled, deadline, _now(), task_id),
+            )
+            return self._decorate(conn, self._require(conn, task_id))
+
+    def expire_overdue(self, *, now: datetime | None = None) -> list[str]:
+        """Fail queued tasks whose deadline has passed. Returns their ids."""
+        moment = _stamp(now) or _now()
+        with closing(self._connect()) as conn, write_tx(conn):
+            overdue = [
+                row["id"]
+                for row in conn.execute(
+                    "SELECT id FROM tasks WHERE status = 'queued'"
+                    " AND deadline_at IS NOT NULL AND deadline_at < ?",
+                    (moment,),
+                )
+            ]
+            for task_id in overdue:
+                conn.execute(
+                    "UPDATE tasks SET status = 'failed', error = ?, finished_at = ?,"
+                    " updated_at = ? WHERE id = ? AND status = 'queued'",
+                    (
+                        f"Deadline passed at {moment} before the task could run.",
+                        moment,
+                        moment,
+                        task_id,
+                    ),
+                )
+        return overdue
+
+    def recover_interrupted(self, *, now: datetime | None = None) -> list[str]:
+        """Return tasks left `running` by a previous process to the queue.
+
+        The attempt is refunded because no verdict was ever reached; the retry
+        limit still bounds how many times a task can be recovered and re-run.
+        """
+        moment = _stamp(now) or _now()
+        with closing(self._connect()) as conn, write_tx(conn):
+            interrupted = [
+                row["id"]
+                for row in conn.execute("SELECT id FROM tasks WHERE status = 'running'")
+            ]
+            for task_id in interrupted:
+                conn.execute(
+                    "UPDATE tasks SET status = 'queued', attempts = MAX(attempts - 1, 0),"
+                    " started_at = NULL, updated_at = ?, error = ?"
+                    " WHERE id = ? AND status = 'running'",
+                    (
+                        moment,
+                        "Recovered after a restart; the attempt was refunded.",
+                        task_id,
+                    ),
+                )
+        return interrupted
+
     @staticmethod
     def _require(conn, task_id: str):  # type: ignore[no-untyped-def]
         row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
@@ -403,7 +577,12 @@ class TaskStore:
         ]
         task["dependencies"] = deps
         task["blocked_by"] = blocking
-        task["ready"] = task["status"] == "queued" and not blocking
+        scheduled = task.get("scheduled_for")
+        task["ready"] = (
+            task["status"] == "queued"
+            and not blocking
+            and (scheduled is None or scheduled <= _now())
+        )
         return task
 
     def _decorate_many(self, conn, rows) -> list[dict[str, Any]]:  # type: ignore[no-untyped-def]
@@ -429,11 +608,17 @@ class TaskStore:
             blocking[item["task_id"]].append(item["depends_on"])
 
         out: list[dict[str, Any]] = []
+        now = _now()
         for row in rows:
             task = dict(row)
             task["critical"] = bool(task["critical"])
             task["dependencies"] = deps.get(task["id"], [])
             task["blocked_by"] = blocking.get(task["id"], [])
-            task["ready"] = task["status"] == "queued" and not task["blocked_by"]
+            scheduled = task.get("scheduled_for")
+            task["ready"] = (
+                task["status"] == "queued"
+                and not task["blocked_by"]
+                and (scheduled is None or scheduled <= now)
+            )
             out.append(task)
         return out

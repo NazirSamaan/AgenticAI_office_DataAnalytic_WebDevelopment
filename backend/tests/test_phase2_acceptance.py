@@ -1,0 +1,973 @@
+"""Phase 2 acceptance tests: scheduling, recovery, memory, messaging, Atlas.
+
+All model traffic is mocked, so this module costs BND 0.00. The two stub agents
+live under tests/fixtures/agents and are never part of the production agents
+directory.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Callable
+
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+
+from app.agents.planner import AtlasPlanner
+from app.agents.profile import AgentProfile
+from app.budget.ledger import BudgetEngine
+from app.config import (
+    BudgetConfig,
+    MessagingSettings,
+    ModelsConfig,
+    OrchestratorSettings,
+    ScheduleConfig,
+    load_budget,
+    load_models,
+    load_schedule,
+)
+from app.control import ControlPlane
+from app.db.audit import AuditLog
+from app.db.migrate import apply_migrations
+from app.errors import (
+    EmergencyStopActive,
+    MessagingError,
+    PlanValidationError,
+    SchemaValidationError,
+    TaskNotFound,
+    TaskStateError,
+    TaskValidationError,
+)
+from app.llm.client import LLMService
+from app.llm.router import ModelRouter
+from app.messaging import MessageStore
+from app.orchestrator.engine import Orchestrator
+from app.orchestrator.objectives import ObjectiveService
+from app.orchestrator.registry import AgentRegistry
+from app.orchestrator.runner import TaskOutcome
+from app.orchestrator.tasks import TaskStore
+from app.orchestrator.worker import OrchestrationWorker
+from app.projects import ProjectStore
+from app.scheduling import Scheduler
+from app.settings import Settings
+
+FIXTURE_AGENTS = Path(__file__).parent / "fixtures" / "agents"
+FAKE_KEY = "FAKE_TEST_KEY_NOT_REAL"
+
+USAGE = {
+    "prompt_tokens": 200,
+    "completion_tokens": 40,
+    "prompt_cache_hit_tokens": 0,
+    "prompt_cache_miss_tokens": 200,
+    "total_tokens": 240,
+}
+
+PLAN: dict[str, Any] = {
+    "objective": "Create a requirements document and a QA checklist",
+    "summary": "Two small deliverables, one dependent on the other.",
+    "tasks": [
+        {
+            "id": "T1",
+            "title": "Draft the requirements document",
+            "owner": "stub_a",
+            "rationale": "Requirements are the input to the checklist.",
+            "depends_on": [],
+            "acceptance_criteria": ["lists the dashboard requirements"],
+            "priority": "normal",
+        },
+        {
+            "id": "T2",
+            "title": "Write the QA checklist",
+            "owner": "stub_b",
+            "rationale": "Checks the requirements are testable.",
+            "depends_on": ["T1"],
+            "acceptance_criteria": ["one check per requirement"],
+            "priority": "normal",
+        },
+    ],
+    "confidence": 0.9,
+    "assumptions": [],
+    "open_questions": [],
+    "estimated_cost_bnd": 0.01,
+}
+
+REVIEW_PASS: dict[str, Any] = {
+    "verdict": "pass",
+    "summary": "Both deliverables cover the objective.",
+    "findings": [],
+}
+
+REVIEW_REVISE: dict[str, Any] = {
+    "verdict": "needs_revision",
+    "summary": "The checklist misses a test for the total kWh figure.",
+    "findings": [
+        {
+            "task_index": 1,
+            "issue": "No check covers the kWh total",
+            "required_fix": "Add a verification step for the monthly kWh total",
+        }
+    ],
+}
+
+
+# --------------------------------------------------------------------------- #
+# fixture builders
+# --------------------------------------------------------------------------- #
+def completion(content: str) -> dict[str, Any]:
+    return {
+        "id": "chatcmpl-test",
+        "object": "chat.completion",
+        "model": "deepseek-flash",
+        "choices": [
+            {
+                "index": 0,
+                "message": {"role": "assistant", "content": content},
+                "finish_reason": "stop",
+            }
+        ],
+        "usage": USAGE,
+    }
+
+
+class ScriptedLLM:
+    """Mock DeepSeek: plan JSON, review JSON, or a plain stub answer."""
+
+    def __init__(
+        self,
+        *,
+        plan: dict[str, Any] | None = PLAN,
+        reviews: list[dict[str, Any]] | None = None,
+        answer: str = "STUB RESULT",
+    ) -> None:
+        self.plan = plan
+        self.reviews = list(reviews if reviews is not None else [REVIEW_PASS])
+        self.answer = answer
+        self.calls: list[dict[str, Any]] = []
+
+    def handler(self, request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content)
+        self.calls.append(payload)
+        text = "\n".join(
+            str(message.get("content") or "")
+            for message in payload.get("messages") or []
+            if message.get("role") == "user"
+        )
+        if "Return json only, matching this schema" in text:
+            content = json.dumps(self.plan if self.plan is not None else {})
+        elif "Review the delivered work" in text:
+            review = self.reviews.pop(0) if len(self.reviews) > 1 else self.reviews[0]
+            content = json.dumps(review)
+        else:
+            content = self.answer
+        return httpx.Response(200, json=completion(content))
+
+
+@dataclass
+class Stack:
+    budget: BudgetEngine
+    audit: AuditLog
+    controls: ControlPlane
+    projects: ProjectStore
+    tasks: TaskStore
+    llm: LLMService
+    engine: Orchestrator
+    planner: AtlasPlanner
+    objectives: ObjectiveService
+    scheduler: Scheduler
+    registry: AgentRegistry
+
+    async def aclose(self) -> None:
+        await self.llm.aclose()
+
+
+def orchestrator_settings(**overrides) -> OrchestratorSettings:
+    base = dict(
+        max_concurrent_tasks=2,
+        default_max_attempts=2,
+        max_attempts_cap=5,
+        task_timeout_seconds=5,
+        max_tasks_per_run=20,
+        default_assignee="atlas",
+        worker_enabled=False,
+        worker_tick_seconds=1,
+        max_plan_tasks=8,
+        max_review_rounds=1,
+        max_objective_cost_bnd=1.0,
+    )
+    base.update(overrides)
+    return OrchestratorSettings(**base)
+
+
+def build_stack(
+    db_path: Path,
+    *,
+    handler: Callable,
+    agents_dir: Path = FIXTURE_AGENTS,
+    settings: OrchestratorSettings | None = None,
+    max_review_rounds: int = 1,
+) -> Stack:
+    models_cfg: ModelsConfig = load_models()
+    budget_cfg: BudgetConfig = load_budget()
+    schedule_cfg: ScheduleConfig = load_schedule()
+    cfg = settings or orchestrator_settings()
+
+    budget = BudgetEngine(db_path, budget_cfg, schedule_cfg.utc_offset_hours)
+    audit = AuditLog(db_path)
+    controls = ControlPlane(db_path, audit)
+    projects = ProjectStore(db_path)
+    tasks = TaskStore(db_path)
+    llm = LLMService(
+        api_key=FAKE_KEY,
+        models_cfg=models_cfg,
+        budget_cfg=budget_cfg,
+        budget=budget,
+        schedule_cfg=schedule_cfg,
+        transport=httpx.MockTransport(handler),
+        controls=controls,
+    )
+    router = ModelRouter(models_cfg, budget_cfg, budget)
+    registry = AgentRegistry(agents_dir)
+    runners = registry.build_runners(llm=llm, router=router, projects=projects, tasks=tasks)
+    engine = Orchestrator(
+        store=tasks,
+        runners=runners,
+        controls=controls,
+        cfg=cfg,
+        audit=audit,
+        projects=projects,
+    )
+    planner = AtlasPlanner(
+        llm=llm,
+        profile=AgentProfile.load("atlas"),
+        models_cfg=models_cfg,
+        budget_cfg=budget_cfg,
+        budget=budget,
+        router=router,
+        max_tasks=cfg.max_plan_tasks,
+    )
+    objectives = ObjectiveService(
+        planner=planner,
+        tasks=tasks,
+        projects=projects,
+        orchestrator=engine,
+        budget=budget,
+        scheduler=Scheduler(schedule_cfg),
+        audit=audit,
+        deliverables_dir=db_path.parent / "deliverables",
+        allowed_agents=engine.agents,
+        max_cost_bnd_cap=cfg.max_objective_cost_bnd,
+        max_review_rounds=max_review_rounds,
+        llm=llm,
+    )
+    return Stack(
+        budget=budget,
+        audit=audit,
+        controls=controls,
+        projects=projects,
+        tasks=tasks,
+        llm=llm,
+        engine=engine,
+        planner=planner,
+        objectives=objectives,
+        scheduler=Scheduler(schedule_cfg),
+        registry=registry,
+    )
+
+
+# --------------------------------------------------------------------------- #
+# scheduling and deadlines
+# --------------------------------------------------------------------------- #
+def test_non_urgent_work_is_deferred_out_of_the_peak_window() -> None:
+    scheduler = Scheduler(load_schedule())
+    peak = datetime(2026, 12, 1, 2, 0, tzinfo=timezone.utc)  # Tue 10:00 Brunei
+
+    assert scheduler.is_peak(peak) is True
+    assert scheduler.next_off_peak(peak) == datetime(
+        2026, 12, 1, 4, 0, tzinfo=timezone.utc
+    )
+    assert scheduler.schedule_for(urgent=False, now=peak) == datetime(
+        2026, 12, 1, 4, 0, tzinfo=timezone.utc
+    )
+    # An urgent Founder request is not deferred.
+    assert scheduler.schedule_for(urgent=True, now=peak) == peak
+
+    off_peak = datetime(2026, 12, 1, 5, 0, tzinfo=timezone.utc)
+    assert scheduler.schedule_for(urgent=False, now=off_peak) == off_peak
+
+
+def test_schedule_is_described_in_brunei_time() -> None:
+    scheduler = Scheduler(load_schedule())
+    described = scheduler.describe(datetime(2026, 12, 1, 5, 0, tzinfo=timezone.utc))
+    assert described["timezone"] == "Asia/Brunei"
+    assert described["now_local"].startswith("2026-12-01T13:00:00")
+
+
+def test_a_task_scheduled_for_the_future_cannot_be_claimed(db_path: Path) -> None:
+    store = TaskStore(db_path)
+    future = datetime.now(timezone.utc) + timedelta(hours=1)
+    task = store.create(subject="later", assignee="atlas", scheduled_for=future)
+
+    assert task["ready"] is False
+    assert store.counts()["ready"] == 0
+    assert store.claim() is None
+
+    store.reschedule(task["id"], scheduled_for=datetime.now(timezone.utc))
+    assert store.counts()["ready"] == 1
+    assert store.claim()["id"] == task["id"]
+
+
+def test_deadlines_are_future_dated_and_expire_queued_work(db_path: Path) -> None:
+    store = TaskStore(db_path)
+    with pytest.raises(TaskValidationError):
+        store.create(
+            subject="late",
+            assignee="atlas",
+            deadline_at=datetime.now(timezone.utc) - timedelta(minutes=1),
+        )
+
+    task = store.create(
+        subject="deadline",
+        assignee="atlas",
+        deadline_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+    )
+    dependent = store.create(
+        subject="downstream", assignee="atlas", dependencies=[task["id"]]
+    )
+
+    expired = store.expire_overdue(
+        now=datetime.now(timezone.utc) + timedelta(minutes=10)
+    )
+    assert expired == [task["id"]]
+    assert store.get(task["id"])["status"] == "failed"
+    assert "Deadline" in store.get(task["id"])["error"]
+
+    cancelled = store.cancel_dependents(task["id"], reason="dependency missed deadline")
+    assert cancelled == [dependent["id"]]
+
+
+def test_dependency_edges_reject_cycles_and_failed_prerequisites(db_path: Path) -> None:
+    store = TaskStore(db_path)
+    first = store.create(subject="first", assignee="atlas")
+    second = store.create(subject="second", assignee="atlas")
+
+    store.add_dependency(second["id"], first["id"])
+    with pytest.raises(TaskValidationError):
+        store.add_dependency(first["id"], second["id"])
+    with pytest.raises(TaskValidationError):
+        store.add_dependency(first["id"], first["id"])
+
+    claimed = store.claim()
+    assert claimed["id"] == first["id"]
+    store.fail(first["id"], error="boom", terminal=True)
+    third = store.create(subject="third", assignee="atlas")
+    with pytest.raises(TaskStateError):
+        store.add_dependency(third["id"], first["id"])
+
+
+# --------------------------------------------------------------------------- #
+# restart recovery and budget reconciliation
+# --------------------------------------------------------------------------- #
+def test_a_running_task_is_recovered_after_a_restart(db_path: Path) -> None:
+    store = TaskStore(db_path)
+    task = store.create(subject="interrupted", assignee="atlas")
+    store.claim()
+    assert store.get(task["id"])["status"] == "running"
+
+    recovered = store.recover_interrupted()
+    assert recovered == [task["id"]]
+    fresh = store.get(task["id"])
+    assert fresh["status"] == "queued"
+    assert fresh["attempts"] == 0  # the attempt was refunded
+    assert "restart" in fresh["error"]
+    assert store.claim()["id"] == task["id"]
+
+
+def test_an_open_reservation_is_settled_at_its_estimate(db_path: Path) -> None:
+    budget = BudgetEngine(db_path, load_budget(), utc_offset_hours=8.0)
+    reservation = budget.reserve(
+        agent="atlas", model="deepseek-flash", estimated_usd=0.01, task_id="t1"
+    )
+    assert budget.snapshot().reserved_bnd > 0
+
+    recovered = budget.recover_open_reservations()
+    assert [item["id"] for item in recovered] == [reservation.id]
+    snapshot = budget.snapshot()
+    assert snapshot.reserved_bnd == 0
+    assert snapshot.month_spend_bnd > 0
+
+    rows = budget.recent_requests(limit=5)
+    assert rows[0]["status"] == "recovered_estimate"
+    assert rows[0]["task_id"] == "t1"
+
+
+# --------------------------------------------------------------------------- #
+# shared project memory
+# --------------------------------------------------------------------------- #
+def test_project_memory_is_ranked_bounded_and_scoped(db_path: Path) -> None:
+    projects = ProjectStore(db_path)
+    first = projects.create(objective="Electricity dashboard")
+    second = projects.create(objective="Something else")
+
+    projects.add_memory(first["id"], kind="requirement", content="Show monthly kWh totals")
+    projects.add_memory(first["id"], kind="decision", content="Use a simple bar chart")
+    projects.add_memory(first["id"], kind="fact", content="The brand colour is green")
+    projects.add_memory(second["id"], kind="requirement", content="Unrelated project")
+
+    ranked = projects.relevant(first["id"], "monthly kWh totals chart", limit=2)
+    assert ranked
+    assert all(entry["project_id"] == first["id"] for entry in ranked)
+    assert ranked[0]["content"] == "Show monthly kWh totals"
+
+    context = projects.context(first["id"], "kWh", max_chars=200)
+    assert "Electricity dashboard" in context
+    assert "Unrelated project" not in context
+    assert len(context) <= 200
+
+    with pytest.raises(Exception):
+        projects.memory("does-not-exist")
+
+
+async def test_the_runner_injects_relevant_memory_into_the_prompt(db_path: Path) -> None:
+    captured: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content)
+        captured.append(payload)
+        return httpx.Response(200, json=completion("requirements drafted"))
+
+    stack = build_stack(db_path, handler=handler)
+    project = stack.projects.create(objective="Electricity dashboard")
+    stack.projects.add_memory(
+        project["id"],
+        kind="requirement",
+        content="The dashboard must show monthly kWh totals",
+        importance=5,
+    )
+    stack.tasks.create(
+        subject="Draft requirements",
+        assignee="stub_a",
+        project_id=project["id"],
+    )
+    claimed = stack.tasks.claim()
+    assert claimed is not None
+    runner = stack.registry.build_runners(
+        llm=stack.llm,
+        router=ModelRouter(load_models(), load_budget(), stack.budget),
+        projects=stack.projects,
+    )["stub_a"]
+    outcome = await runner.run(claimed)
+    await stack.aclose()
+
+    assert outcome.output
+    system_prompt = captured[0]["messages"][0]["content"]
+    assert "monthly kWh totals" in system_prompt
+    assert len(system_prompt) < 4000
+
+
+# --------------------------------------------------------------------------- #
+# structured agent messaging
+# --------------------------------------------------------------------------- #
+def messaging_stack(db_path: Path, **overrides) -> tuple[MessageStore, ProjectStore]:
+    projects = ProjectStore(db_path)
+    project = projects.create(objective="messaging test")
+    settings = MessagingSettings(**overrides) if overrides else MessagingSettings()
+    store = MessageStore(
+        db_path,
+        agents=lambda: ["agent1", "agent2", "agent3", "agent4", "agent5"],
+        cfg=settings,
+        audit=AuditLog(db_path),
+        projects=projects,
+    )
+    store.project_id = project["id"]  # type: ignore[attr-defined]
+    return store, projects
+
+
+def send(store: MessageStore, **overrides) -> dict[str, Any]:
+    payload = dict(
+        project_id=store.project_id,  # type: ignore[attr-defined]
+        sender="agent1",
+        recipient="agent2",
+        purpose="delegate",
+        required_action="draft the section",
+        expected_output="markdown",
+        task_id=None,
+        parent_id=None,
+    )
+    payload.update(overrides)
+    return store.send(**payload)
+
+
+def test_a_message_is_stored_with_its_envelope_and_audited(db_path: Path) -> None:
+    store, _ = messaging_stack(db_path)
+    message = send(store, payload="please write 200 words")
+
+    assert message["sender"] == "agent1"
+    assert message["recipient"] == "agent2"
+    assert message["hop_count"] == 0
+    assert message["token_estimate"] > 0
+    assert message["status"] == "sent"
+
+    audit = AuditLog(db_path)
+    assert audit.recent(limit=5)[0]["action"] == "message.send"
+    assert audit.verify()["valid"] is True
+
+
+def test_messages_refuse_unknown_agents_and_wrong_projects(db_path: Path) -> None:
+    store, projects = messaging_stack(db_path)
+    with pytest.raises(MessagingError):
+        send(store, sender="nobody")
+    with pytest.raises(MessagingError):
+        send(store, recipient="founder@example.com")
+    with pytest.raises(MessagingError):
+        send(store, recipient="agent1")
+
+    other = projects.create(objective="other project")
+    other_task = TaskStore(db_path).create(
+        subject="other task", assignee="atlas", project_id=other["id"]
+    )
+    with pytest.raises(MessagingError):
+        send(store, task_id=other_task["id"])
+    with pytest.raises(TaskNotFound):
+        send(store, task_id="not-a-task")
+
+
+def test_message_hops_are_bounded(db_path: Path) -> None:
+    store, _ = messaging_stack(db_path, max_hops=2)
+
+    first = send(store, sender="agent1", recipient="agent2")
+    second = send(store, sender="agent2", recipient="agent3", parent_id=first["id"])
+    assert second["hop_count"] == 1
+    third = send(store, sender="agent3", recipient="agent4", parent_id=second["id"])
+    assert third["hop_count"] == 2
+    with pytest.raises(MessagingError) as hop_error:
+        send(store, sender="agent4", recipient="agent5", parent_id=third["id"])
+    assert "hop limit" in str(hop_error.value)
+
+
+def test_circular_delegation_is_refused(db_path: Path) -> None:
+    store, _ = messaging_stack(db_path, max_hops=5)
+
+    first = send(store, sender="agent1", recipient="agent2")
+    second = send(store, sender="agent2", recipient="agent3", parent_id=first["id"])
+    # A reply to the parent's sender is normal.
+    reply = send(store, sender="agent3", recipient="agent2", parent_id=second["id"])
+    assert reply["hop_count"] == 2
+    # agent1 already appears earlier in the chain: that is a loop.
+    with pytest.raises(MessagingError) as circular:
+        send(store, sender="agent2", recipient="agent1", parent_id=reply["id"])
+    assert "circular" in str(circular.value)
+
+
+def test_message_token_and_per_task_budgets_are_enforced(db_path: Path) -> None:
+    store, _ = messaging_stack(db_path, max_message_tokens=20, max_messages_per_task=2)
+    with pytest.raises(MessagingError):
+        send(store, payload="this payload is far too long to fit in a twenty token budget")
+
+    store2, _ = messaging_stack(db_path, max_messages_per_task=2)
+    project_id = store2.project_id  # type: ignore[attr-defined]
+    task = TaskStore(db_path).create(
+        subject="messaging task", assignee="atlas", project_id=project_id
+    )
+    send(store2, task_id=task["id"])
+    send(store2, task_id=task["id"])
+    with pytest.raises(MessagingError):
+        send(store2, task_id=task["id"])
+
+
+# --------------------------------------------------------------------------- #
+# two stub agents through the real engine
+# --------------------------------------------------------------------------- #
+def test_the_registry_discovers_the_two_test_stub_agents(db_path: Path) -> None:
+    registry = AgentRegistry(FIXTURE_AGENTS)
+    assert registry.names() == ["stub_a", "stub_b"]
+    assert registry.enabled() == ["stub_a", "stub_b"]
+    # The production directory is untouched.
+    assert "stub_a" not in AgentRegistry().names()
+
+
+async def test_dependent_stub_tasks_run_in_order(db_path: Path) -> None:
+    order: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content)
+        text = payload["messages"][-1]["content"]
+        title = text.split("Delegated task: ", 1)[1].split("\n", 1)[0]
+        order.append(title)
+        return httpx.Response(200, json=completion(f"done: {title}"))
+
+    stack = build_stack(db_path, handler=handler)
+    first = stack.tasks.create(subject="T1 requirements", assignee="stub_a")
+    second = stack.tasks.create(
+        subject="T2 checklist", assignee="stub_b", dependencies=[first["id"]]
+    )
+    summary = await stack.engine.drain()
+    await stack.aclose()
+
+    assert summary["completed"] == 2
+    assert order == ["T1 requirements", "T2 checklist"]
+    assert stack.tasks.get(second["id"])["status"] == "completed"
+
+
+async def test_a_dependent_task_receives_the_upstream_output(db_path: Path) -> None:
+    prompts: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content)
+        prompts.append(payload["messages"][-1]["content"])
+        if "Delegated task: T1 requirements" in payload["messages"][-1]["content"]:
+            return httpx.Response(200, json=completion("REQUIREMENTS BODY"))
+        return httpx.Response(200, json=completion("CHECKLIST BODY"))
+
+    stack = build_stack(db_path, handler=handler)
+    first = stack.tasks.create(subject="T1 requirements", assignee="stub_a")
+    stack.tasks.create(
+        subject="T2 checklist", assignee="stub_b", dependencies=[first["id"]]
+    )
+    summary = await stack.engine.drain()
+    await stack.aclose()
+
+    assert summary["completed"] == 2
+    assert "Upstream work you depend on" in prompts[1]
+    assert "REQUIREMENTS BODY" in prompts[1]
+
+
+async def test_paid_request_concurrency_never_exceeds_two(db_path: Path) -> None:
+    active = 0
+    peak = 0
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal active, peak
+        active += 1
+        peak = max(peak, active)
+        await asyncio.sleep(0.03)
+        active -= 1
+        return httpx.Response(200, json=completion("done"))
+
+    stack = build_stack(db_path, handler=handler)
+    for index in range(5):
+        stack.tasks.create(subject=f"task {index}", assignee="stub_a")
+    summary = await stack.engine.drain()
+    await stack.aclose()
+
+    assert summary["completed"] == 5
+    assert peak == 2, f"peak concurrent paid requests was {peak}"
+
+
+# --------------------------------------------------------------------------- #
+# Atlas planning, review and the objective workflow
+# --------------------------------------------------------------------------- #
+async def test_atlas_rejects_unauthorised_owners_and_cyclic_plans(db_path: Path) -> None:
+    scripted = ScriptedLLM(plan={**PLAN})
+    scripted.plan = json.loads(json.dumps(PLAN))
+    scripted.plan["tasks"][0]["owner"] = "ghost_agent"
+    stack = build_stack(db_path, handler=scripted.handler)
+
+    with pytest.raises(PlanValidationError) as error:
+        await stack.planner.plan(
+            "objective", allowed_agents=["stub_a", "stub_b"]
+        )
+    await stack.aclose()
+    assert "ghost_agent" in str(error.value)
+
+
+async def test_atlas_rejects_a_cyclic_plan(db_path: Path) -> None:
+    scripted = ScriptedLLM(plan=json.loads(json.dumps(PLAN)))
+    scripted.plan["tasks"][0]["depends_on"] = ["T2"]
+    stack = build_stack(db_path, handler=scripted.handler)
+
+    with pytest.raises(PlanValidationError):
+        await stack.planner.plan("objective", allowed_agents=["stub_a", "stub_b"])
+    await stack.aclose()
+
+
+async def test_atlas_rejects_a_task_carrying_unauthorised_tools(db_path: Path) -> None:
+    scripted = ScriptedLLM(plan=json.loads(json.dumps(PLAN)))
+    scripted.plan["tasks"][0]["tools"] = ["send_email"]
+    stack = build_stack(db_path, handler=scripted.handler)
+
+    with pytest.raises(SchemaValidationError):
+        await stack.planner.plan("objective", allowed_agents=["stub_a", "stub_b"])
+    await stack.aclose()
+
+
+async def test_objective_end_to_end_with_two_stub_agents(db_path: Path) -> None:
+    scripted = ScriptedLLM(reviews=[REVIEW_PASS])
+    stack = build_stack(db_path, handler=scripted.handler)
+
+    result = await stack.objectives.submit(
+        "Create a simple project requirements document and a quality assurance "
+        "checklist for a basic household electricity monitoring dashboard.",
+        max_cost_bnd=0.05,
+        urgent=True,
+    )
+    await stack.aclose()
+
+    assert result["status"] == "completed"
+    assert result["review"]["verdict"] == "pass"
+    assert len(result["tasks"]) == 2
+    assert all(task["status"] == "completed" for task in result["tasks"])
+    assert result["plan"]["tasks"][1]["depends_on"] == ["T1"]
+    assert result["spent_bnd"] > 0
+    assert result["estimate"]["total_bnd"] > 0
+    assert result["reviewer"]["prompt_tokens"] > 0
+    assert result["reviewer"]["cost_bnd"] > 0
+
+    deliverables = result["deliverables"]
+    assert len(deliverables) == 2
+    for path in deliverables:
+        assert Path(path).is_file()
+        assert "STUB RESULT" in Path(path).read_text(encoding="utf-8")
+
+    # Shared memory holds the objective, the plan, outcomes and deliverables.
+    kinds = {
+        entry["kind"]: entry
+        for entry in stack.projects.memory(result["project"]["id"], limit=100)
+    }
+    assert {"requirement", "decision", "outcome", "deliverable"} <= set(kinds)
+    assert stack.projects.get(result["project"]["id"])["status"] == "completed"
+    assert stack.audit.verify()["valid"] is True
+
+    actions = [entry["action"] for entry in stack.audit.recent(limit=100)]
+    assert "objective.accepted" in actions
+    assert "objective.finished" in actions
+
+
+async def test_objective_repairs_after_a_needs_revision_review(db_path: Path) -> None:
+    scripted = ScriptedLLM(reviews=[REVIEW_REVISE, REVIEW_PASS])
+    stack = build_stack(db_path, handler=scripted.handler)
+
+    result = await stack.objectives.submit(
+        "Create a requirements document and QA checklist.", max_cost_bnd=0.05, urgent=True
+    )
+    await stack.aclose()
+
+    assert result["repair_rounds"] == 1
+    assert len(result["tasks"]) == 3
+    repair = [task for task in result["tasks"] if task["kind"] == "repair"]
+    assert len(repair) == 1
+    assert repair[0]["status"] == "completed"
+    assert result["status"] == "completed"
+
+
+async def test_objective_fail_verdict_is_reported_without_crashing(db_path: Path) -> None:
+    scripted = ScriptedLLM(
+        reviews=[
+            {
+                "verdict": "fail",
+                "summary": "The work cannot meet the objective in this budget.",
+                "findings": [],
+            }
+        ]
+    )
+    stack = build_stack(db_path, handler=scripted.handler)
+
+    result = await stack.objectives.submit(
+        "Create a requirements document and QA checklist.", max_cost_bnd=0.05, urgent=True
+    )
+    await stack.aclose()
+
+    assert result["review"]["verdict"] == "fail"
+    assert result["status"] == "needs_attention"
+    # Deliverables are still written and reported, even on a failed review.
+    assert len(result["deliverables"]) == 2
+    assert all(Path(path).is_file() for path in result["deliverables"])
+
+
+async def test_objective_refuses_immediately_when_stopped(db_path: Path) -> None:
+    scripted = ScriptedLLM()
+    stack = build_stack(db_path, handler=scripted.handler)
+    stack.controls.engage_emergency_stop(actor="founder", reason="acceptance test")
+
+    with pytest.raises(EmergencyStopActive):
+        await stack.objectives.submit("anything", max_cost_bnd=0.01)
+    await stack.aclose()
+
+    assert stack.projects.list() == []
+    assert scripted.calls == []
+
+
+async def test_objective_cost_cap_rejects_an_over_budget_plan(db_path: Path) -> None:
+    scripted = ScriptedLLM()
+    stack = build_stack(db_path, handler=scripted.handler)
+
+    with pytest.raises(PlanValidationError) as error:
+        await stack.objectives.submit("expensive", max_cost_bnd=0.0000001)
+    await stack.aclose()
+    assert "exceeds the allowed cap" in str(error.value)
+
+
+class EmptyThenUseful:
+    """Mock executor: first attempt emits only reasoning, second emits content."""
+
+    def __init__(self) -> None:
+        self.agent = "atlas"
+        self.calls = 0
+
+    async def run(self, task):  # type: ignore[no-untyped-def]
+        self.calls += 1
+        if self.calls == 1:
+            return TaskOutcome(
+                output="   ",
+                cost_bnd=0.0002,
+                completion_tokens=800,
+                reasoning_tokens=750,
+                model="deepseek-flash",
+            )
+        return TaskOutcome(output="real answer", cost_bnd=0.0002, model="deepseek-flash")
+
+
+async def test_an_empty_model_output_is_retried_not_completed(db_path: Path) -> None:
+    store = TaskStore(db_path)
+    runner = EmptyThenUseful()
+    engine = Orchestrator(
+        store=store,
+        runners={"atlas": runner},
+        controls=ControlPlane(db_path),
+        cfg=orchestrator_settings(),
+        audit=AuditLog(db_path),
+    )
+    task = store.create(subject="empty output", assignee="atlas")
+
+    summary = await engine.drain()
+
+    assert summary["retried"] == 1
+    assert summary["completed"] == 1
+    final = store.get(task["id"])
+    assert final["status"] == "completed"
+    assert final["output"] == "real answer"
+    assert final["attempts"] == 2
+    assert final["cost_bnd"] == pytest.approx(0.0004)
+
+
+# --------------------------------------------------------------------------- #
+# background worker
+# --------------------------------------------------------------------------- #
+class WorkerRunner:
+    def __init__(self) -> None:
+        self.agent = "atlas"
+        self.calls: list[str] = []
+
+    async def run(self, task):  # type: ignore[no-untyped-def]
+        self.calls.append(str(task["id"]))
+        return TaskOutcome(output="worker result", cost_bnd=0.0, model="deepseek-flash")
+
+
+async def test_the_worker_idles_for_free_and_picks_up_new_work(db_path: Path) -> None:
+    store = TaskStore(db_path)
+    runner = WorkerRunner()
+    engine = Orchestrator(
+        store=store,
+        runners={"atlas": runner},
+        controls=ControlPlane(db_path),
+        cfg=orchestrator_settings(),
+        audit=AuditLog(db_path),
+    )
+    worker = OrchestrationWorker(orchestrator=engine, store=store, tick_seconds=0.05)
+    worker.start()
+    try:
+        await asyncio.sleep(0.15)
+        assert runner.calls == [], "an idle worker must not run an agent"
+        assert worker.ticks >= 1
+
+        task = store.create(subject="wake up", assignee="atlas")
+        worker.wake()
+        for _ in range(100):
+            if store.get(task["id"])["status"] == "completed":
+                break
+            await asyncio.sleep(0.02)
+        assert store.get(task["id"])["status"] == "completed"
+        assert runner.calls == [task["id"]]
+    finally:
+        await worker.stop()
+    assert worker.running is False
+
+
+# --------------------------------------------------------------------------- #
+# API surface
+# --------------------------------------------------------------------------- #
+def make_api_client(tmp_path: Path, *, handler: Callable) -> TestClient:
+    from app.main import create_app
+
+    settings = Settings(
+        deepseek_api_key=FAKE_KEY,
+        nexus_data_dir=tmp_path,
+        nexus_allow_no_key=True,
+        nexus_worker_enabled=False,
+        nexus_agents_dir=FIXTURE_AGENTS,
+        nexus_deliverables_dir=tmp_path / "deliverables",
+    )
+    return TestClient(create_app(settings, transport=httpx.MockTransport(handler)))
+
+
+def test_project_memory_and_message_api(tmp_path: Path) -> None:
+    scripted = ScriptedLLM()
+    with make_api_client(tmp_path, handler=scripted.handler) as client:
+        project = client.post(
+            "/api/projects", json={"objective": "Household dashboard"}
+        ).json()
+        memory = client.post(
+            f"/api/projects/{project['id']}/memory",
+            json={"kind": "requirement", "content": "Show kWh per month", "importance": 5},
+        )
+        assert memory.status_code == 200
+
+        message = client.post(
+            f"/api/projects/{project['id']}/messages",
+            json={
+                "sender": "stub_a",
+                "recipient": "stub_b",
+                "purpose": "delegate",
+                "required_action": "review the draft",
+                "expected_output": "verdict",
+            },
+        )
+        assert message.status_code == 200, message.text
+        assert message.json()["hop_count"] == 0
+
+        detail = client.get(f"/api/projects/{project['id']}").json()
+        assert detail["project"]["id"] == project["id"]
+        assert len(detail["memory"]) == 1
+        assert len(detail["messages"]) == 1
+
+        audit = client.get("/api/audit").json()
+        assert audit["chain"]["valid"] is True
+        assert "message.send" in [entry["action"] for entry in audit["entries"]]
+
+
+def test_objective_api_runs_the_whole_workflow(tmp_path: Path) -> None:
+    scripted = ScriptedLLM()
+    with make_api_client(tmp_path, handler=scripted.handler) as client:
+        response = client.post(
+            "/api/objectives",
+            json={
+                "objective": "Create a requirements document and QA checklist.",
+                "max_cost_bnd": 0.05,
+                "urgent": True,
+            },
+        )
+        assert response.status_code == 200, response.text
+        data = response.json()
+        assert data["status"] == "completed"
+        assert data["review"]["verdict"] == "pass"
+        assert data["spent_bnd"] > 0
+
+        # Test runs must not pollute the real data/projects directory.
+        assert all(
+            str(path).startswith(str(tmp_path)) for path in data["deliverables"]
+        )
+
+        status = client.get("/api/orchestrator/status").json()
+        assert status["worker"]["running"] is False
+        assert status["schedule"]["timezone"] == "Asia/Brunei"
+        assert status["known_agents"] == [
+            {"name": "stub_a", "enabled": True},
+            {"name": "stub_b", "enabled": True},
+        ]
+
+        ledger = client.get("/api/budget/requests").json()["requests"]
+        assert ledger and all(row["status"] == "ok" for row in ledger)

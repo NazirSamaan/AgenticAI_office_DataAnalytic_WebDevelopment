@@ -266,6 +266,53 @@ class BudgetEngine:
                 (datetime.now(timezone.utc).isoformat(timespec="seconds"), reservation_id),
             )
 
+    def recover_open_reservations(self) -> list[dict[str, Any]]:
+        """Settle holds left active by a previous process.
+
+        A crash between reserving and settling leaves an active hold that would
+        block budget forever, and no recorded cost. Recovery settles it at the
+        *estimated* cost and marks the ledger row `recovered_estimate`. That is
+        deliberately conservative: the budget may over-count a failed request,
+        but it can never quietly under-count one.
+        """
+        recovered: list[dict[str, Any]] = []
+        moment = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        with closing(self._connect()) as conn, write_tx(conn):
+            rows = conn.execute(
+                "SELECT id, created_at, month, day, agent, task_id, model,"
+                " estimated_usd, estimated_bnd FROM reservations"
+                " WHERE status = 'active'"
+            ).fetchall()
+            for row in rows:
+                conn.execute(
+                    "INSERT INTO cost_ledger"
+                    " (created_at, month, day, agent, task_id, model, peak,"
+                    "  prompt_tokens, completion_tokens, cache_hit_tokens,"
+                    "  cache_miss_tokens, reasoning_tokens, cost_usd, cost_bnd,"
+                    "  latency_ms, status, routing_reason)"
+                    " VALUES (?, ?, ?, ?, ?, ?, 0, 0, 0, 0, 0, 0, ?, ?, 0,"
+                    " 'recovered_estimate', ?)",
+                    (
+                        moment,
+                        row["month"],
+                        row["day"],
+                        row["agent"],
+                        row["task_id"],
+                        row["model"],
+                        row["estimated_usd"],
+                        row["estimated_bnd"],
+                        "reservation left open by a previous process; settled at "
+                        "the worst-case estimate",
+                    ),
+                )
+                conn.execute(
+                    "UPDATE reservations SET status = 'settled', settled_at = ?"
+                    " WHERE id = ? AND status = 'active'",
+                    (moment, row["id"]),
+                )
+                recovered.append(dict(row))
+        return recovered
+
     # ------------------------------------------------------------------ #
     # reporting
     # ------------------------------------------------------------------ #

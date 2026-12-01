@@ -449,6 +449,7 @@ def make_client(tmp_path: Path, *, api_key: str = "FAKE_TEST_KEY_NOT_REAL") -> T
         deepseek_api_key=api_key,
         nexus_data_dir=tmp_path,
         nexus_allow_no_key=True,
+        nexus_worker_enabled=False,
     )
     app = create_app(
         settings, transport=httpx.MockTransport(lambda request: httpx.Response(200, json=completion()))

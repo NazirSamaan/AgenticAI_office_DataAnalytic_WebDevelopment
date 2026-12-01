@@ -38,6 +38,7 @@ from app.errors import (
 )
 from app.orchestrator.runner import TaskRunner
 from app.orchestrator.tasks import TaskStore
+from app.projects import ProjectStore
 logger = logging.getLogger("nexus.orchestrator")
 
 
@@ -63,6 +64,7 @@ class Orchestrator:
         audit: AuditLog | None = None,
         allow_paid_calls: bool = True,
         actor: str = "orchestrator",
+        projects: ProjectStore | None = None,
     ) -> None:
         self.store = store
         self.runners = dict(runners)
@@ -71,6 +73,7 @@ class Orchestrator:
         self.audit = audit
         self.allow_paid_calls = allow_paid_calls
         self.actor = actor
+        self.projects = projects
         self._busy = False
 
     # ------------------------------------------------------------------ #
@@ -98,24 +101,33 @@ class Orchestrator:
     # ------------------------------------------------------------------ #
     # one drain
     # ------------------------------------------------------------------ #
-    async def drain(self, *, max_tasks: int | None = None) -> dict[str, Any]:
+    async def drain(
+        self,
+        *,
+        max_tasks: int | None = None,
+        max_cost_bnd: float | None = None,
+    ) -> dict[str, Any]:
         if self._busy:
             raise OrchestratorBusy("A scheduler run is already draining the queue.")
         self._busy = True
         try:
-            return await self._drain(max_tasks)
+            return await self._drain(max_tasks, max_cost_bnd)
         finally:
             self._busy = False
 
-    async def _drain(self, max_tasks: int | None) -> dict[str, Any]:
+    async def _drain(
+        self, max_tasks: int | None, max_cost_bnd: float | None
+    ) -> dict[str, Any]:
         summary: dict[str, Any] = {
             "dispatched": 0,
             "completed": 0,
             "failed": 0,
             "retried": 0,
+            "expired": 0,
             "refused": None,
             "skipped_agents": [],
             "cost_bnd": 0.0,
+            "cost_cap_reached": False,
             "tasks": [],
         }
 
@@ -125,6 +137,28 @@ class Orchestrator:
             self._refuse(refusal)
             summary["queue"] = self.store.counts()
             return summary
+
+        # Deadlines are enforced before any claim: a task past its deadline is
+        # not worth a paid call, and its dependents can never run.
+        for task_id in self.store.expire_overdue():
+            summary["expired"] += 1
+            self._audit(
+                "task.expired",
+                task_id,
+                outcome="error",
+                detail="deadline passed before the task could run",
+            )
+            cancelled = self.store.cancel_dependents(
+                task_id, reason="A dependency missed its deadline; it can never become ready."
+            )
+            if cancelled:
+                self._audit(
+                    "task.cancelled",
+                    task_id,
+                    outcome="ok",
+                    detail="queued dependents cancelled after a missed deadline",
+                    metadata={"cancelled": cancelled},
+                )
 
         limit = min(
             max_tasks if max_tasks and max_tasks > 0 else self.cfg.max_tasks_per_run,
@@ -138,6 +172,7 @@ class Orchestrator:
                 len(inflight) < self.cfg.max_concurrent_tasks
                 and summary["dispatched"] < limit
                 and summary["refused"] is None
+                and not self._cost_cap_hit(summary, max_cost_bnd)
             ):
                 task = self.store.claim(exclude_agents=blocked_agents)
                 if task is None:
@@ -221,8 +256,9 @@ class Orchestrator:
                 else:
                     summary["failed"] += 1
 
+        summary["cost_cap_reached"] = self._cost_cap_hit(summary, max_cost_bnd)
         summary["queue"] = self.store.counts()
-        if summary["dispatched"]:
+        if summary["dispatched"] or summary["expired"]:
             self._audit(
                 "orchestrator.run",
                 target=None,
@@ -233,6 +269,8 @@ class Orchestrator:
                     "completed": summary["completed"],
                     "failed": summary["failed"],
                     "retried": summary["retried"],
+                    "expired": summary["expired"],
+                    "cost_cap_reached": summary["cost_cap_reached"],
                     "skipped_agents": summary["skipped_agents"],
                     "cost_bnd": summary["cost_bnd"],
                 },
@@ -284,6 +322,21 @@ class Orchestrator:
             self._after_failure(task, updated)
             return self._from(updated)
 
+        if not str(outcome.output or "").strip():
+            # A model can spend its whole output budget on reasoning and emit no
+            # content. That is not a completed deliverable: retry it.
+            updated = self.store.fail(
+                task_id,
+                error=(
+                    "Executor returned an empty output "
+                    f"({outcome.completion_tokens} completion tokens, "
+                    f"{outcome.reasoning_tokens} reasoning)."
+                ),
+                cost_bnd=outcome.cost_bnd,
+            )
+            self._after_failure(task, updated)
+            return self._from(updated)
+
         updated = self.store.complete(
             task_id,
             output=outcome.output,
@@ -311,11 +364,38 @@ class Orchestrator:
                 "cost_bnd": outcome.cost_bnd,
             },
         )
+        self._remember_outcome(task, updated)
         return self._from(updated)
+
+    def _remember_outcome(
+        self, task: Mapping[str, Any], updated: Mapping[str, Any]
+    ) -> None:
+        """Write the task result into shared project memory (bounded)."""
+        project_id = task.get("project_id")
+        if self.projects is None or not project_id:
+            return
+        output = " ".join(str(updated.get("output") or "").split())
+        try:
+            self.projects.add_memory(
+                str(project_id),
+                kind="outcome",
+                content=f"{task.get('subject', 'task')}: {output[:400]}",
+                source_task_id=str(task["id"]),
+                created_by=str(task.get("assignee") or "orchestrator"),
+                importance=1,
+            )
+        except Exception:  # noqa: BLE001 - memory must not break the queue
+            logger.exception("could not record outcome memory for %s", task["id"])
 
     # ------------------------------------------------------------------ #
     # helpers
     # ------------------------------------------------------------------ #
+    @staticmethod
+    def _cost_cap_hit(summary: Mapping[str, Any], cap: float | None) -> bool:
+        if cap is None or cap <= 0:
+            return False
+        return float(summary.get("cost_bnd") or 0.0) >= cap
+
     def _preflight_refusal(self) -> str | None:
         if not self.allow_paid_calls:
             return (

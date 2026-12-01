@@ -1,7 +1,7 @@
 # PROJECT_STATE — Nexus AI Office
 
 **Owner:** Founder & Chairman (human). **CEO agent:** Atlas.
-**Last updated:** 2026-12-01 (Phase 2 Step 1 + pytest temp-dir sandbox fix)
+**Last updated:** 2026-12-01 (Phase 2 Step 9 — orchestration completion, acceptance tests, one live objective)
 **DeepSeek docs read:** 2026-12-01 — <https://api-docs.deepseek.com>
 Pages: Models & Pricing · Rate Limit & Isolation · Token & Token Usage · JSON Output · Tool Calls · Thinking Mode · Context Caching.
 
@@ -87,17 +87,37 @@ Pages: Models & Pricing · Rate Limit & Isolation · Token & Token Usage · JSON
   - **API:** `POST /api/tasks`, `GET /api/tasks`, `GET /api/tasks/{id}`, `POST /api/tasks/{id}/cancel` (reason required), `POST /api/orchestrator/run`, `GET /api/orchestrator/status`. Creation validates the assignee against enabled agents, caps `max_attempts`, and is audited (`task.create`). Every engine transition is audited: `task.completed`, `task.retried`, `task.failed`, `task.refused`, `task.cancelled`, `orchestrator.refused`, `orchestrator.run`.
   - **Verification:** `122 passed` (`pytest backend`, exit 0) — 27 orchestration tests plus 2 test-environment guards; suite runs inside the file sandbox now, no elevated permissions. Smoke test on `:8031` with a throwaway database and `NEXUS_DISABLE_PAID_CALLS=1`: created a task and a dependent task (`ready=false` until the first completes), run refused without spending, chain valid, cancel cascaded. No live paid task was executed — see below.
   - **pytest temp-dir fix:** pytest's `0o700` temp dirs were unreadable under the sandbox. `--basetemp=.pytest_tmp` (project-local, gitignored) plus a scoped `Path.mkdir` mode relaxation in `backend/tests/conftest.py`; details in Exact run commands.
+- **Step 9 — Phase 2 completion, acceptance tests and one live orchestration run.**
+  - **Queue completion (`005_orchestration.sql`, additive).** `tasks` gained `project_id`, `scheduled_for`, `deadline_at`, `review_round`; new tables `projects`, `project_memory`, `agent_messages`. New store operations: `add_dependency` (cycle-safe, refuses failed prerequisites), `reschedule`, `expire_overdue`, `recover_interrupted` (refunds the interrupted attempt), and project-scoped `list`. Claiming now requires the scheduled start to have arrived.
+  - **Automatic scheduling (`app/scheduling.py`).** Pure arithmetic over `config/schedule.yaml` (verified peak windows; Asia/Brunei UTC+8): urgent work runs now, non-urgent work created inside a peak window is scheduled to the window's end, which is the off-peak rate. `NOW` is injectable for tests. Scheduling makes no model call, so an idle scheduler costs **zero tokens**.
+  - **Background worker (`app/orchestrator/worker.py`).** Tick loop (default 20 s) drains the queue only when a local `ready` count is non-zero; it can be woken on task creation, respects the control plane/budget via the engine, and suspends while an objective owns the queue. `GET /api/orchestrator/status` reports worker state and the current schedule window.
+  - **Restart recovery.** On lifespan start: running tasks go back to `queued` (attempt refunded), and every reservation left `active` by the previous process is settled at its **worst-case estimate** with a `recovered_estimate` ledger row — conservative, never under-counts budget. Both are audited (`task.recovered`, `reservation.recovered`).
+  - **Shared project memory (`app/projects.py`).** Projects plus seven kinds of memory (requirement, fact, decision, deliverable, dependency, issue, outcome), all project-scoped. `relevant()` ranks by keyword overlap + importance + kind weight; `context()` returns a bounded block (default 1 500 chars) and only that block is injected into a prompt. Runner injects it into the system prompt; task completion writes an `outcome` entry.
+  - **Structured agent messages (`app/messaging.py`).** Full envelope (sender, recipient, project, task, purpose, required action, expected output, payload, timestamp, hop count, token estimate, status). Refuses unknown agents, cross-project tasks/parents, self-messages, loops (recipient earlier in the chain), chains over `max_hops`, per-task message counts and a project token budget. Every accepted message is audited (`message.send`).
+  - **Atlas CEO workflow (`app/agents/planner.py`, `app/orchestrator/objectives.py`).** `POST /api/objectives` → project → Atlas plan via `complete_json` against `agents/atlas/output_schema.json` → code validation (enabled owners only, unique ids, dependencies exist, Kahn cycle check, task cap, cost estimate against the objective cap and remaining preferred budget) → tasks created in dependency order → bounded drains → Atlas review (verdict pass / needs_revision / fail) → at most one repair round → deliverables written as markdown under `data/projects/<project>/` → report. One objective at a time; the worker stands down.
+  - **Test-only stub agents.** `backend/tests/fixtures/agents/stub_a` and `stub_b` exist only for tests; the production registry (`agents/`) still contains **Atlas only**. The temporary live-run agents live in `data/acceptance-agents/` and are loaded only through `NEXUS_AGENTS_DIR`.
+  - **Automated tests: `152 passed`** (`pytest backend`, exit 0) — includes scheduling/off-peak, deadlines, cycle rejection, restart recovery, reservation reconciliation, memory scoping/bounds, message caps, two stub agents, dependency-order execution, upstream-output injection, peak concurrency of exactly 2 paid requests, Atlas owner/cycle/tool rejection, objective end-to-end, review repair, fail verdict, cost cap, stop refusal, worker idling, and the HTTP surface. All model traffic is `MockTransport`; **BND 0.00**.
+  - **Migration check on a copy of the populated live database:** `004_tasks` and `005_orchestration` applied; 4 ledger / 11 message / 3 audit rows preserved; `integrity_check = ok`; 29 task columns.
+  - **Live acceptance run (real Flash calls, cap `NEXUS_HARD_CAP_BND=0.15`, separate run database).** Objective: *"Create a simple project requirements document and a corresponding quality assurance checklist for a basic household electricity monitoring dashboard."*
+    - Attempt 1 (13 calls, BND 0.0076595733): plan + 4 tasks + repairs ran; the final review returned `verdict: "fail"`, which the review schema rejected → `SchemaValidationError`. Fixed: `fail` is now a valid verdict and maps to `needs_attention`, and a failed review no longer skips deliverables/report.
+    - Attempt 2 (2 calls, BND 0.0016020595): the plan JSON was cut off at the chat output limit → fixed with `planner_max_tokens: 1600` for plan/review.
+    - Attempt 3 (10 calls, **BND 0.006791678**, **47.17 s**): Atlas planned 4 tasks over 2 agents, all 7 tasks (4 plan + 3 corrections) completed, 6 deliverable files written, Atlas review returned **needs_revision** (content quality: checklist built on provisional requirement IDs; two accuracy inconsistencies). Project status `needs_attention`.
+    - Attempt 3 tokens: **prompt 8 070** (cache hit 2 176 / miss 5 894), **completion 7 283**, **reasoning 2 932**; model `deepseek-flash`, off-peak for every call.
+    - All three attempts: **25 paid calls, prompt 25 086 (hit 9 344 / miss 15 742), completion 16 741, reasoning 5 235, BND 0.0160533108**; every ledger row `status='ok'`; zero open reservations; audit chain valid (22 rows, head `e7494d49…`).
+    - **The production ledger was not written to:** this session cannot write `%LOCALAPPDATA%\NexusAI`. The live run's ledger is `data/live-step9/nexus.db` (gitignored); the DeepSeek account sees the real spend.
+  - **Bugs the live run exposed, fixed afterwards (mock-verified, not live-verified):** an empty model output was marked `completed` (now retried, with a regression test); dependent tasks did not receive upstream deliverables, only a 400-char memory snippet (runner now injects bounded upstream outputs — this caused the `needs_revision` verdict); mocked API tests wrote deliverables into the real `data/projects/` (deliverables directory is now a setting, tests use tmp_path).
+  - **Sandbox verification not possible in this session:** the session file policy is `danger-full-access` and approval prompts are disabled, so the suite could not be re-run under `workspace-write`. Exact command for the Founder is in Exact run commands. The `Path.mkdir` shim is test-only (`backend/tests/conftest.py`), maps `0o700 → 0o750` (owner/group, not world-readable) and the app never uses that mode.
 
 ## In progress
 
-- Nothing mid-change. Phase 2 Step 1 is complete and verified as far as mock + refusal paths go. Its paid path has **not** been run live yet.
+- Nothing mid-change. Phase 2 is implemented and tested; the live workflow ran end-to-end once, with Atlas's content verdict `needs_revision`.
 
-## Next — Phase 2, in order
+## Next — after the Founder's Phase 2 decision
 
-1. **Specialist agents** behind the same control plane and queue (e.g. analyst, builder, reviewer) — each is an `agents/<name>/` directory with `enabled: true`; the registry picks it up on restart.
-2. **Live, tiny engine run:** one routine Flash task through `/api/orchestrator/run` under a tightened `NEXUS_HARD_CAP_BND` (needs the Founder's go-ahead; nothing was spent in Step 8).
+1. **Optional clean live rerun** of the same objective after the upstream-output fix, under the same BND 0.15 cap (estimated < BND 0.01). Needs explicit approval; attempts 1–3 spent BND 0.0160533108.
+2. **Task board UI** for projects, queue, memory, messages and objective reports on top of the existing endpoints.
 3. **Jailed subprocess sandbox** for code execution: CPU / memory / wall-clock limits, no network (no Docker on this machine).
-4. Then the task board UI (queue + per-task status/output) on top of the existing endpoints.
+4. **Production specialist agents** — deliberately not enabled in this step.
 5. Optional hardening carried over: publish the audit head hash, populate 2026 Chinese holidays, restore conversation history in the UI.
 
 ## Known issues / risks
@@ -106,19 +126,23 @@ Pages: Models & Pricing · Rate Limit & Isolation · Token & Token Usage · JSON
 - **Docker absent** → code execution (Phase 2+) must use a jailed subprocess with CPU/memory/time limits and no network. Stated plainly, not simulated.
 - `config/schedule.yaml → cn_public_holidays` is empty: Chinese holidays for 2026 are not verified yet. Empty list only makes cost estimates slightly pessimistic (safe direction).
 - Streaming: if the API returns no usage block, the ledger records `status='estimated_usage'` using the local estimator. That is marked, never presented as exact.
-- Repo is **public**. `main` is two local commits ahead of `origin/main` (`7d29802`) with Phase 2 Step 1, not pushed. `backend/.env` and the SQLite database are gitignored; no secrets are tracked.
-- **Four** live paid requests exist: the Phase-1 turn plus the three Step 6 turns, **BND 0.0007473851** in total. No other paid traffic.
+- Repo is **public**. Local `main` is ahead of `origin/main` (`7d29802`) with the Phase 2 work; not pushed. `backend/.env` and the SQLite database are gitignored; no secrets are tracked.
+- **29 live paid requests exist:** the Phase-1 turn and three Step 6 turns (**BND 0.0007473851**), plus 25 Step 9 acceptance calls (**BND 0.0160533108**). Total **BND 0.0168006959**.
 - **The 2-request ceiling is per process.** Single-process Phase 1 is covered; a multi-worker deployment would need a shared limiter before it is safe.
 - **The UI does not restore history on reload.** Conversations persist in SQLite; the screen does not reload them. Cosmetic, but it is a real limitation.
 - **Audit chain limit, stated plainly:** `verify()` catches deletions and naive edits. Someone who drops the triggers *and* recomputes every hash leaves a self-consistent chain, and Phase 1 has no external anchor to catch that. A published head hash or an off-box copy would close it.
 - **Pre-existing rows in the live database:** four old user rows (ids 1, 3, 4, 5) predate the pre-flight fix. Only ids 3–5 are orphans — id 1 has an assistant reply. An earlier note called all four orphans; that was wrong by one. All four were left untouched, because rewriting history is what the audit log exists to prevent.
 - **Emergency stop is fail-safe but not fail-open-proof:** it is stored in the database, so it survives restarts. Clearing it requires a stated reason from an operator, which is audited.
-- **The orchestration engine's paid path is not live-tested.** Mocked executors and every refusal path are covered; a real Flash task through `/api/orchestrator/run` has not run yet. Nothing was spent in Step 8.
-- **`POST /api/orchestrator/run` is synchronous.** A drain of many tasks (each up to 180 s) holds one HTTP request open. Fine for a handful of tasks; a job runner is the next step if queues get long.
+- **The orchestration engine's paid path is live-tested, with a content caveat.** Three attempts (25 calls, BND 0.0160533108): two failed on our own structured-output bugs, the third completed plan → 7 tasks → review → 6 files. Atlas's final verdict was `needs_revision`, so the project is `needs_attention`; the cause was traced to missing upstream context for dependent tasks, fixed afterwards and covered by mocks but **not re-run live**.
+- **`POST /api/orchestrator/run` and `POST /api/objectives` are synchronous.** A long objective holds one HTTP request open (47 s in the live run). Fine for a handful of tasks; a job queue in front of it is the next step for long work.
 - **Task executors are built at startup.** A newly added `agents/<name>/` directory needs a server restart; that is deliberate (no config re-read on the hot path).
-- **The drain lock is per process,** like the 2-request ceiling. One uvicorn worker is assumed; multi-worker needs a shared queue lock.
-- **Task cost can understate a failed attempt.** A paid call that fails after being charged (e.g. structured-output validation) lands in `cost_ledger` but not on the task row. The ledger remains the money truth; the task field is informational.
-- **Engine runs only when asked.** There is no background scheduler: a task stays `queued` until `/api/orchestrator/run` is called. That is intentional while budget discipline is the priority.
+- **Worker, drain lock and the 2-request ceiling are per process.** One uvicorn worker is assumed; multi-worker needs shared locks.
+- **An objective interrupted by a process crash is not resumed as an objective.** Task rows and reservations recover on restart, but Atlas's review/report/finalisation does not resume automatically.
+- **Task cost can understate a failed attempt.** A paid call that fails after being charged lands in `cost_ledger` but not on the task row; the ledger is the money truth.
+- **The live acceptance ledger is not the production ledger.** This session could not write `%LOCALAPPDATA%\NexusAI`, so the live run used `data/live-step9/nexus.db` (gitignored). The DeepSeek account carries the real spend; the production monthly ledger still shows only the four Phase-1/Step-6 requests.
+- **Messaging and memory are plaintext in SQLite.** Project boundaries are enforced in code, but there is no field-level encryption and no redaction of memory text before injection.
+- **Temporary live-run agents** live in `data/acceptance-agents/` and are loaded only through `NEXUS_AGENTS_DIR`. They are not in `agents/` and are never enabled by a normal startup; do not point `NEXUS_AGENTS_DIR` there in production.
+- **Sandbox equivalence is unverified.** The suite was run under `danger-full-access`; the `workspace-write` run is documented below but was not executed from this session.
 
 ## Exact run commands
 
@@ -175,6 +199,29 @@ Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8000/api/orchestrator/run `
 Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:8000/api/tasks/$($t.id)/cancel" `
   -ContentType application/json -Body '{"reason":"no longer needed"}'
 
+# ---- Phase 2: projects, shared memory, agent messages ----
+$p = Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8000/api/projects `
+  -ContentType application/json -Body '{"objective":"Household electricity dashboard"}'
+Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:8000/api/projects/$($p.id)/memory" `
+  -ContentType application/json -Body '{"kind":"requirement","content":"show monthly kWh","importance":5}'
+Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:8000/api/projects/$($p.id)/messages" `
+  -ContentType application/json `
+  -Body '{"sender":"atlas","recipient":"analyst","purpose":"delegate","required_action":"draft","expected_output":"markdown"}'
+Invoke-RestMethod "http://127.0.0.1:8000/api/projects/$($p.id)"
+
+# ---- Phase 2: Atlas objective (PLAN -> DELEGATE -> REVIEW -> REPORT; PAID) ----
+# For an acceptance run, enable temporary agents via a throwaway directory:
+#   $env:NEXUS_AGENTS_DIR="$PWD\data\acceptance-agents"
+# and tighten the hard cap first:
+#   $env:NEXUS_HARD_CAP_BND="0.15"
+Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8000/api/objectives `
+  -ContentType application/json -Body '{
+    "objective":"Create a simple project requirements document and a QA checklist for a household electricity dashboard.",
+    "max_cost_bnd":0.15,"urgent":true,"name":"acceptance"}'
+
+# worker / scheduler state
+Invoke-RestMethod http://127.0.0.1:8000/api/orchestrator/status
+
 # migration check for a populated database (copies, then applies pending only)
 .\.venv\Scripts\python.exe scripts\check_upgrade.py `
   "$env:LOCALAPPDATA\NexusAI\nexus.db" "$env:TEMP\nexus-upgrade-copy.db"
@@ -189,21 +236,33 @@ Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:8000/api/tasks/$($t.id)/ca
 > 1. `backend/pyproject.toml` sets `--basetemp=.pytest_tmp`, keeping the temp
 >    tree next to the project instead of in the OS temp dir;
 > 2. `backend/tests/conftest.py` relaxes exactly that one mode (`0o700` →
->    `0o755`) on `Path.mkdir` for the test run. App code never uses `0o700`,
->    so application behaviour is unchanged.
+>    `0o750`) on `Path.mkdir` for the test run. App code never uses `0o700`,
+>    so application behaviour is unchanged; `0o750` keeps test temp files
+>    owner/group-only rather than world-readable.
 >
 > `.pytest_tmp/` is gitignored. `test_test_environment.py` guards both the
-> shim and the project-local basetemp. Verified with `122 passed`; run from the
+> shim and the project-local basetemp. Verified with `152 passed`; run from the
 > project root as `<.venv>\Scripts\python.exe -m pytest backend`.
+>
+> **Sandbox check the Founder can run** (this session could not select
+> `workspace-write`): start a shell with only workspace write access, then
+> `.\\.venv\\Scripts\\python.exe -m pytest backend`. Nothing outside
+> `.pytest_tmp/` (gitignored), `data/` (gitignored), `frontend/dist` or the
+> repository files should be written. If it fails, the exact denied path is
+> the evidence to send back.
 
 ## Cost spent so far
 
-**BND 0.0007473851** across four live DeepSeek Flash requests:
+**BND 0.0168006959** across 29 live DeepSeek Flash requests:
 
 - Phase 1: 446 in / 92 out, peak rate — **BND 0.0003152837**.
 - Step 6: 2,071 in / 385 out over three turns, off-peak — **BND 0.0004321014**.
+- Step 9 live acceptance (off-peak, cap BND 0.15): **25 calls, 25,086 in (9,344 cache hit / 15,742 miss), 16,741 out, 5,235 reasoning — BND 0.0160533108** (0.107× the cap).
+  - Attempt 1: 13 calls, BND 0.0076595733 — review-schema bug.
+  - Attempt 2: 2 calls, BND 0.0016020595 — plan JSON truncated at the chat output limit.
+  - Attempt 3 (completed): 10 calls, BND 0.006791678, 47.17 s.
 
-Reasoning tokens: 0 in all four requests, so nothing to double-bill. Every other test mocks the HTTP layer; documentation pages were fetched free. **Step 8 added no paid calls:** the orchestration engine was verified with mocked executors, a refusal-only smoke test, and a throwaway database.
+Reasoning tokens are already inside completion tokens and are never double-billed. Every other test mocks the HTTP layer; documentation pages were fetched free. Step 8 added no paid calls. The Step 9 spend is real on the DeepSeek account; it is recorded in the run-scoped ledger `data/live-step9/nexus.db` (gitignored), **not** in the production ledger — this session could not write `%LOCALAPPDATA%\NexusAI`.
 
 ## Phase 1 gate status
 
@@ -221,21 +280,47 @@ Reasoning tokens: 0 in all four requests, so nothing to double-bill. Every other
 | Global emergency stop + per-agent pause, enforced before any spend | ✅ | `app/control.py`; guard in `check_can_pay`/`_reserve`; `test_controls.py`; browser check |
 | One real tiny live Flash conversation | ✅ | Step 6: 3 turns, 2,071 in / 385 out, USD 0.00033468, 2.2% of the BND 0.02 cap |
 | Secrets never printed, logged, committed or requested in chat | ✅ | scans (71 blobs, zero credential shapes); `.env` gitignored; `git ls-files` clean; key never leaves the server |
-| Repo stays public with no privacy change | ✅ | public `AgenticAI_office_DataAnalytic_WebDevelopment`; `origin/main` = `7d29802`, local `main` ahead with Phase 2 Step 1 (unpushed) |
-| Tests use mocked HTTP; live calls only when sanctioned | ✅ | 93 tests, all `MockTransport`; live runs were explicitly approved |
+| Repo stays public with no privacy change | ✅ | public `AgenticAI_office_DataAnalytic_WebDevelopment`; `origin/main` = `7d29802`, local `main` ahead with Phase 2 (unpushed) |
+| Tests use mocked HTTP; live calls only when sanctioned | ✅ | 152 tests, all `MockTransport`; live runs were explicitly approved |
 | PROJECT_STATE.md kept current | ✅ | this file, updated at every step |
 
 ## Phase 2 progress
 
 | Step | Status | Evidence |
 |---|---|---|
-| 1. Durable task queue with dependency gating | ✅ | `004_tasks.sql`, `app/orchestrator/tasks.py`; claim is one `BEGIN IMMEDIATE`; tests cover gating, priority, retries, cascade cancel |
-| 2. Bounded orchestration engine | ✅ | `app/orchestrator/engine.py`; concurrency ceiling, per-task timeout, `max_tasks_per_run`, one drain at a time, audited transitions |
-| 3. Agent registry + task executor | ✅ | `app/orchestrator/registry.py`, `runner.py`; only `enabled: true` agents get work; Atlas is the only executor |
-| 4. HTTP control surface | ✅ | `/api/tasks` (+ cancel), `/api/orchestrator/run`, `/api/orchestrator/status`; assignee/attempt validation |
-| 5. Live paid task through the engine | ⏳ | not run — needs the Founder's go-ahead; no Phase 2 spend yet |
-| 6. Task board UI | ⏳ | endpoints exist; no screen yet |
-| 7. Jailed subprocess sandbox | ⏳ | next after specialist agents |
+| 1. Durable task queue with dependency gating | ✅ | `004_tasks.sql`, `app/orchestrator/tasks.py`; claim is one `BEGIN IMMEDIATE`; gating, priority, retries, cascade cancel tested |
+| 2. Bounded orchestration engine | ✅ | `engine.py`; concurrency ceiling (exactly 2 paid requests peak), per-task timeout, `max_tasks_per_run`, one drain at a time, audited transitions |
+| 3. Priorities, dependencies, cycle rejection, deadlines, scheduled start | ✅ | `005_orchestration.sql`; `add_dependency` walks prerequisites; `scheduled_for`/`deadline_at`; `expire_overdue`; tests |
+| 4. Automatic scheduling (Asia/Brunei, off-peak) | ✅ | `app/scheduling.py`; urgent runs now, non-urgent deferred to the peak window's end; zero-token arithmetic |
+| 5. Background worker and restart recovery | ✅ | `worker.py` ticks, idles at zero tokens; startup recovers running tasks and settles open reservations at estimate; tests |
+| 6. Shared project memory | ✅ | `app/projects.py`; seven kinds, project-scoped, ranked and bounded injection; runner + outcome writes; tests |
+| 7. Structured agent messaging | ✅ | `app/messaging.py`; full envelope, hop/token/per-task caps, loop rejection, audit; tests |
+| 8. Atlas CEO workflow | ✅ | `app/agents/planner.py`, `app/orchestrator/objectives.py`; validated plan → tasks → drains → review → repair → deliverables → report; live run executed |
+| 9. Two stub agents | ✅ | `backend/tests/fixtures/agents/stub_a|stub_b` (test-only); dependency order, two-agent execution, concurrency tested |
+| 10. HTTP surface | ✅ | tasks, projects, memory, messages, objectives, orchestrator/status; 152 tests |
+| 11. Live paid orchestration | ✅ ran / ⚠️ verdict | 25 calls, BND 0.0160533108; final Atlas verdict `needs_revision` (content), so `needs_attention`, not a clean content pass |
+| 12. Task board UI | ⏳ | endpoints exist; no screen yet |
+| 13. Jailed subprocess sandbox | ⏳ | not built (no Docker on this machine) |
+
+## Phase 2 acceptance gate
+
+| Gate requirement | Status | Evidence |
+|---|---|---|
+| Persistent task queue works | ✅ | migration 005, store, restart recovery, persisted rows |
+| Dependency management works | ✅ | gating, cascade cancel, cycle rejection, upstream-context injection |
+| Automatic scheduling works | ✅ | scheduler + worker; idle tick makes no model call |
+| Restart recovery is verified | ✅ | tests: interrupted task requeued (attempt refunded), open reservation settled at estimate |
+| Shared project memory works | ✅ | project-scoped, ranked, bounded; injected into prompts; tested |
+| Structured agent messaging works | ✅ | envelope, hop/token budgets, loops refused, audited |
+| Atlas planning and delegation work | ✅ | live: plan (4 tasks, 2 agents, dependencies) → 7 completed tasks |
+| All automated tests pass | ✅ | **152 passed**, `pytest backend`, mocked HTTP, BND 0.00 |
+| Budget restrictions are enforced | ✅ | cap override 0.15 active; 25 calls spent 0.0160533108; 0 open reservations; atomic worst-case reserve before every call |
+| One small live orchestration test succeeds | ✅ orchestration / ⚠️ content | end-to-end run completed; genuine files; Atlas review returned `needs_revision` |
+| Actual token usage and cost are recorded | ✅ | per-call ledger in `data/live-step9/nexus.db`; totals in Cost spent so far |
+| Security limitations are disclosed | ✅ | Known issues / risks |
+| `workspace-write` sandbox verification | ⚠️ not run | session policy was `danger-full-access`; exact command documented for the Founder |
+
+**Phase 2 is not self-approved.** It is ready for the Founder's decision with two disclosed caveats: the live objective's Atlas verdict was `needs_revision` (the upstream-context fix is mock-verified only), and the suite was not re-run under `workspace-write`.
 
 ## Missing or deferred (not part of the Phase 1 gate)
 

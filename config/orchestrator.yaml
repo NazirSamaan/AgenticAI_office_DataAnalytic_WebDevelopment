@@ -1,14 +1,10 @@
-# Orchestration engine settings — read by app/config.py, enforced in
+# Orchestration settings — read by app/config.py, enforced in
 # app/orchestrator/. No limit here is hardcoded in logic.
-#
-# The task queue itself is the durable unit of work: a task is claimed, run,
-# then completed or retried. Failures never disappear silently.
 
 orchestrator:
-  # How many tasks may execute at once. Keep this at or below
+  # How many tasks may execute at once. Keep at or below
   # budget.yaml limits.max_concurrent_paid_requests: each task makes one paid
-  # call per attempt, so a larger value would queue on the LLM semaphore and
-  # only add latency, not throughput.
+  # call per attempt, so a larger value only queues on the LLM semaphore.
   max_concurrent_tasks: 2
 
   # A claimed task that raises is retried this many times by default.
@@ -16,13 +12,41 @@ orchestrator:
   # Hard ceiling, whatever a caller asks for.
   max_attempts_cap: 5
 
-  # One task's executor call may not run longer than this; it fails and is
-  # retried like any other failure.
+  # One task's executor call may not run longer than this.
   task_timeout_seconds: 180
 
-  # A single drain stops after this many dispatches, so a bug cannot spin a
-  # scheduler forever.
+  # A single drain stops after this many dispatches.
   max_tasks_per_run: 20
 
   # Tasks without an explicit assignee go to this agent.
   default_assignee: atlas
+
+  # Background worker: drains the queue on a timer. An idle tick makes no paid
+  # call at all, so idle scheduling costs zero tokens.
+  worker_enabled: true
+  worker_tick_seconds: 20
+
+  # Atlas planning limits.
+  max_plan_tasks: 8
+  max_review_rounds: 1
+  # Planning and review produce structured JSON; 900 tokens (the chat limit)
+  # can cut the JSON mid-string. This is the ceiling for those two calls.
+  planner_max_tokens: 1600
+  # Hard ceiling on any single objective run, in BND. A caller may ask for a
+  # lower cap; the backend refuses anything above this.
+  max_objective_cost_bnd: 1.00
+
+messaging:
+  # Delegation depth allowed from the first message.
+  max_hops: 4
+  # Messages allowed per task, and estimated tokens per project.
+  max_messages_per_task: 20
+  max_message_tokens: 20000
+  # Payload guard so a message cannot be used as a bulk data channel.
+  max_payload_chars: 4000
+
+memory:
+  # Only a bounded slice of shared memory is ever injected into a prompt.
+  max_injected_chars: 1500
+  max_content_chars: 4000
+  max_entries: 500

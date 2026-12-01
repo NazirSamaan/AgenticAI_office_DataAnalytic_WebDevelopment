@@ -17,7 +17,7 @@ import pytest
 # denied", long before any test runs. `--basetemp=.pytest_tmp` alone does not
 # help: pytest recreates that directory with mode 0o700 too.
 #
-# Relax exactly that one mode (0o700 -> 0o755) while the suite runs. App code
+# Relax exactly that one mode (0o700 -> 0o750, owner/group only) while the suite runs. App code
 # never calls mkdir() with an explicit 0o700, so this is a test-runner shim,
 # not a change in application behaviour.
 _original_mkdir = pathlib.Path.mkdir
@@ -25,7 +25,7 @@ _original_mkdir = pathlib.Path.mkdir
 
 def _mkdir_owner_rx(self: pathlib.Path, mode: int = 0o777, *args, **kwargs):
     if mode == 0o700:
-        mode = 0o755
+        mode = 0o750
     return _original_mkdir(self, mode, *args, **kwargs)
 
 

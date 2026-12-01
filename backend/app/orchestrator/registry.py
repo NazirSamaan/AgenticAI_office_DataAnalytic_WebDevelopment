@@ -17,6 +17,8 @@ from app.errors import ConfigError
 from app.llm.client import LLMService
 from app.llm.router import ModelRouter
 from app.orchestrator.runner import AgentTaskRunner
+from app.orchestrator.tasks import TaskStore
+from app.projects import ProjectStore
 
 logger = logging.getLogger("nexus.registry")
 
@@ -71,10 +73,23 @@ class AgentRegistry:
     # executors
     # ------------------------------------------------------------------ #
     def build_runners(
-        self, *, llm: LLMService, router: ModelRouter
+        self,
+        *,
+        llm: LLMService,
+        router: ModelRouter,
+        projects: ProjectStore | None = None,
+        tasks: TaskStore | None = None,
+        memory_chars: int = 1500,
     ) -> dict[str, AgentTaskRunner]:
         runners: dict[str, AgentTaskRunner] = {}
         for name in self.enabled():
             profile = self.load(name)
-            runners[name] = AgentTaskRunner(profile=profile, llm=llm, router=router)
+            runners[name] = AgentTaskRunner(
+                profile=profile,
+                llm=llm,
+                router=router,
+                projects=projects,
+                tasks=tasks,
+                memory_chars=memory_chars,
+            )
         return runners

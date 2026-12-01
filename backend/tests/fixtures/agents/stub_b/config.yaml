@@ -1,0 +1,7 @@
+# Test-only agent. Not part of agents/ and never enabled in production.
+agent: stub_b
+role: Stub Agent B
+enabled: true
+max_tokens: 120
+history_limit: 4
+allowed_tools: []

@@ -51,6 +51,14 @@ class Settings(BaseSettings):
     # Tighten the monthly hard cap for a single run (e.g. 0.02 for a live test).
     # It can only lower the configured cap; the loader rejects anything higher.
     nexus_hard_cap_bnd: float | None = None
+    # Override the agents directory (acceptance runs use a throwaway directory
+    # so temporary test agents never become production employees).
+    nexus_agents_dir: Path | None = None
+    # Background queue worker. Defaults on; a test or demo may switch it off.
+    nexus_worker_enabled: bool = True
+    # Where objective deliverables are written. Defaults to
+    # <repo>/data/projects; tests point this at their own temp directory.
+    nexus_deliverables_dir: Path | None = None
 
     @property
     def db_path(self) -> Path:

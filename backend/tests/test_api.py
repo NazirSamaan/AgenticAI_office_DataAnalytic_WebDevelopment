@@ -62,6 +62,7 @@ def make_client(
         nexus_data_dir=tmp_path,
         nexus_allow_no_key=True,
         nexus_disable_paid_calls=disable_paid_calls,
+        nexus_worker_enabled=False,
     )
     app = create_app(settings, transport=httpx.MockTransport(handler))
     return TestClient(app)

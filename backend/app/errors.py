@@ -125,6 +125,20 @@ class NoRunnerAvailable(NexusError):
     """No agent executor is configured, so nothing can be dispatched."""
 
 
+class ProjectNotFound(NexusError):
+    """No such project; shared memory is never read across projects."""
+
+
+class MessagingError(NexusError):
+    """A message was refused: unknown agent, wrong project, hop limit, token
+    budget, or a circular delegation."""
+
+
+class PlanValidationError(NexusError):
+    """Atlas produced a plan the engine will not execute (unknown agent,
+    dependency cycle, too many tasks, or a cost above the allowed budget)."""
+
+
 # --------------------------------------------------------------------------- #
 # Budget
 # --------------------------------------------------------------------------- #
