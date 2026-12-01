@@ -81,7 +81,7 @@ def create_app(
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         models_cfg = load_models()
-        budget_cfg = load_budget()
+        budget_cfg = load_budget(settings.nexus_hard_cap_bnd)
         schedule_cfg = load_schedule()
 
         applied = apply_migrations(settings.db_path)
@@ -200,7 +200,12 @@ def create_app(
 
     @app.get("/api/budget/status")
     async def budget_status(request: Request) -> dict:
-        return request.app.state.budget.snapshot().as_dict()
+        status = request.app.state.budget.snapshot().as_dict()
+        # Make a tightened cap visible: nobody should mistake 0.02 for the
+        # configured monthly budget.
+        status["hard_cap_override_bnd"] = request.app.state.settings.nexus_hard_cap_bnd
+        status["configured_hard_cap_bnd"] = load_budget().budgets.monthly_hard_cap_bnd
+        return status
 
     @app.get("/api/budget/requests")
     async def budget_requests(request: Request, limit: int = 25) -> dict:

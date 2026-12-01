@@ -189,8 +189,39 @@ def load_models() -> ModelsConfig:
 
 
 @lru_cache(maxsize=1)
-def load_budget() -> BudgetConfig:
+def _budget_cached() -> BudgetConfig:
     return BudgetConfig.model_validate(_load_yaml("budget.yaml"))
+
+
+def load_budget(hard_cap_bnd: float | None = None) -> BudgetConfig:
+    """Load the budget, optionally with a tightened hard cap.
+
+    The override exists so a test run can be capped at, say, BND 0.02 by the
+    same enforcement path that protects the real budget. It can only *tighten*:
+    a value above the configured cap is a configuration error, never a way to
+    spend more than the file allows.
+    """
+    cfg = _budget_cached()
+    if hard_cap_bnd is None:
+        return cfg
+
+    if hard_cap_bnd <= 0:
+        raise ConfigError("NEXUS_HARD_CAP_BND must be greater than zero")
+    if hard_cap_bnd > cfg.budgets.monthly_hard_cap_bnd:
+        raise ConfigError(
+            f"NEXUS_HARD_CAP_BND ({hard_cap_bnd}) may only tighten the configured "
+            f"hard cap ({cfg.budgets.monthly_hard_cap_bnd}); it cannot raise it."
+        )
+
+    budgets = cfg.budgets.model_copy(
+        update={
+            "monthly_hard_cap_bnd": hard_cap_bnd,
+            "monthly_preferred_bnd": min(cfg.budgets.monthly_preferred_bnd, hard_cap_bnd),
+            "emergency_reserve_bnd": min(cfg.budgets.emergency_reserve_bnd, hard_cap_bnd),
+            "daily_target_bnd": min(cfg.budgets.daily_target_bnd, hard_cap_bnd),
+        }
+    )
+    return cfg.model_copy(deep=True, update={"budgets": budgets})
 
 
 @lru_cache(maxsize=1)

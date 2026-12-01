@@ -1,7 +1,7 @@
 # PROJECT_STATE — Nexus AI Office
 
 **Owner:** Founder & Chairman (human). **CEO agent:** Atlas.
-**Last updated:** 2026-12-01 (Phase 1, after Step 5)
+**Last updated:** 2026-12-01 (Phase 1, after Step 6)
 **DeepSeek docs read:** 2026-12-01 — <https://api-docs.deepseek.com>
 Pages: Models & Pricing · Rate Limit & Isolation · Token & Token Usage · JSON Output · Tool Calls · Thinking Mode · Context Caching.
 
@@ -55,16 +55,33 @@ Pages: Models & Pricing · Rate Limit & Isolation · Token & Token Usage · JSON
   - API: `GET /api/system/status`, `POST /api/system/emergency-stop`, `POST /api/system/resume`, `POST /api/agents/{agent}/pause`, `POST /api/agents/{agent}/resume`, `GET /api/audit`, `GET /api/audit/verify`. The audit surface is **read-only** — the OpenAPI schema exposes only `GET` for both audit paths.
   - UI: red **Emergency stop** button, stop banner with the recorded reason, amber pause banner with a resume action, inline reason form (min 3 characters, required), composer disabled while stopped or paused.
 - **Verification:** `86 passed` (`pytest backend -q`, exit 0). Browser run against a throwaway database at :8021 with paid calls disabled: stop engaged → banner + composer disabled; released → restored; Atlas paused → refusal; refused chat audited; chain valid at every step; zero console errors.
+- **Step 6 — live browser conversation under a BND 0.02 cap:**
+  - **Backup first.** `scripts/backup_db.py` takes a snapshot with SQLite's online backup API, not `Copy-Item`: the live database runs in WAL mode, so a plain copy can capture a torn or stale state. Snapshot `C:\Users\User\AppData\Local\NexusAI\backups\nexus-20261201-180740.db` (60.0 KiB), `PRAGMA integrity_check = ok`, taken before the server started.
+  - **Per-run hard cap.** `NEXUS_HARD_CAP_BND` (through `load_budget(hard_cap_bnd=...)`) tightens the cap for one run and is enforced by the same reservation path as the monthly budget. It can only lower the configured cap; anything higher raises `ConfigError`. `/api/budget/status` reports both `hard_cap_override_bnd` and `configured_hard_cap_bnd`.
+  - **Three turns, one conversation, driven from the chat UI** — Flash, thinking off, off-peak:
+
+| # | prompt in (cache hit/miss) | completion | reasoning | USD | BND | latency |
+|---|---|---|---|---|---|---|
+| 1 | 471 (256 / 215) | 224 | 0 | 0.00016742 | 0.000216154 | 2.06 s |
+| 2 | 729 (512 / 217) | 106 | 0 | 0.00009769 | 0.0001261264 | 1.35 s |
+| 3 | 871 (640 / 231) | 55 | 0 | 0.00006957 | 0.000089821 | 1.03 s |
+| **total** | **2,071** | **385** | **0** | **0.00033468** | **0.0004321014** | |
+
+  - **2.2% of the BND 0.02 cap**; no reservations left open. Ledger rows 2–4, all `status='ok'`. Recomputed by hand from the off-peak rates in `config/models.yaml` (0.003 / 0.15 / 0.60 USD per 1M); each row matches to the last stored digit.
+  - Combined with the earlier Phase-1 call, the month stands at **BND 0.0007473851** (the status endpoint rounds to 0.000747).
+  - **Audit:** 3 rows, action `atlas.stream`, outcome `ok`, each carrying model, `thinking=false`, `reasoning_effort=null`, the token split and the cost. Chain valid; head `ae87e69368bbfdc8d86ca07ca2790898f450723e3a6ac6c018db891fb319042e`.
+  - **Bug the live test caught:** the SSE `routing` event was flat while the UI read `event.routing`, so no routing chip and no token/cost footer ever rendered. The event now carries the nested object as well; a regression assertion covers it. Cost also rounded to 4 dp (every turn read `0.0001`); it now shows 6 dp below one cent.
+  - **Verified in-browser:** three replies rendered, chips and footers present on turns 2–3, zero console errors, and the conversation id survived a server restart (the fix was backend-only, so the page was never reloaded). Turn 1 has no footer on screen because it streamed before the fix; its data is in `messages` and `cost_ledger`.
+  - **Not independently verified — the DeepSeek usage page.** The app records only the `usage` block the API returns, and I cannot read the account dashboard. The Founder should compare **USD 0.00033468** for these three turns; at this scale the dashboard may round to `$0.00`.
 
 ## In progress
 
-- Nothing mid-change. Step 5 is complete.
+- Nothing mid-change. Phase 1 Steps 1–6 are complete; Step 7 (confirm the gate, report) is next.
 
-## Next (Step 6–7)
+## Next (Step 7, then Phase 2)
 
-1. Full test run, then one live conversation driven from the browser UI (needs an explicit go-ahead; each turn costs money).
-2. Step 7: update this file, confirm the Phase-1 gate, report to the Founder.
-3. Phase 2 candidates: specialist agents (behind the same control plane), task queue, jailed subprocess sandbox for code execution.
+1. Step 7: confirm the Phase-1 gate against the table below and report. No feature work before that.
+2. Phase 2 candidates: specialist agents (behind the same control plane), task queue, jailed subprocess sandbox for code execution.
 
 ## Known issues / risks
 
@@ -72,10 +89,10 @@ Pages: Models & Pricing · Rate Limit & Isolation · Token & Token Usage · JSON
 - **Docker absent** → code execution (Phase 2+) must use a jailed subprocess with CPU/memory/time limits and no network. Stated plainly, not simulated.
 - `config/schedule.yaml → cn_public_holidays` is empty: Chinese holidays for 2026 are not verified yet. Empty list only makes cost estimates slightly pessimistic (safe direction).
 - Streaming: if the API returns no usage block, the ledger records `status='estimated_usage'` using the local estimator. That is marked, never presented as exact.
-- Repo is **public**. Phase 1 Steps 2–5 are committed and pushed to `main`. `backend/.env` and the SQLite database are gitignored; no secrets are tracked.
-- One live paid request has been made (see "First live DeepSeek call"). No other paid traffic exists.
+- Repo is **public**. Phase 1 Steps 2–5 are committed and pushed to `main`; Step 6 is committed locally and awaits a push decision. `backend/.env` and the SQLite database are gitignored; no secrets are tracked.
+- **Four** live paid requests exist: the Phase-1 turn plus the three Step 6 turns, **BND 0.0007473851** in total. No other paid traffic.
 - **Audit chain limit, stated plainly:** `verify()` catches deletions and naive edits. Someone who drops the triggers *and* recomputes every hash leaves a self-consistent chain, and Phase 1 has no external anchor to catch that. A published head hash or an off-box copy would close it.
-- **Pre-existing rows in the live database:** four user messages were persisted before the pre-flight fix, from turns that were then refused. They are left in place deliberately — the audit rule is that history is not rewritten.
+- **Pre-existing rows in the live database:** four old user rows (ids 1, 3, 4, 5) predate the pre-flight fix. Only ids 3–5 are orphans — id 1 has an assistant reply. An earlier note called all four orphans; that was wrong by one. All four were left untouched, because rewriting history is what the audit log exists to prevent.
 - **Emergency stop is fail-safe but not fail-open-proof:** it is stored in the database, so it survives restarts. Clearing it requires a stated reason from an operator, which is audited.
 
 ## Exact run commands
@@ -83,6 +100,9 @@ Pages: Models & Pricing · Rate Limit & Isolation · Token & Token Usage · JSON
 ```powershell
 # from the project root
 .\.venv\Scripts\python.exe -m pytest backend -q
+
+# consistent live-database backup (run before any live/spending session)
+.\.venv\Scripts\python.exe scripts\backup_db.py
 
 # frontend (only when UI source changes)
 cd frontend
@@ -99,6 +119,9 @@ cd backend
 # safe mode: start with spending disabled (UI / demos / smoke tests)
 $env:NEXUS_DISABLE_PAID_CALLS="1"
 
+# tighten the hard cap for one run (can only lower the configured cap)
+$env:NEXUS_HARD_CAP_BND="0.02"
+
 # emergency stop (durable across restarts; needs a reason)
 Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8000/api/system/emergency-stop `
   -ContentType application/json -Body '{"reason":"runaway spending"}'
@@ -112,15 +135,20 @@ Invoke-RestMethod http://127.0.0.1:8000/api/audit/verify
 
 ## Cost spent so far
 
-**BND 0.0003152837** — one paid DeepSeek Flash request (446 in / 92 out, thinking off, peak rate).
-Every other test mocks the HTTP layer; documentation pages were fetched free. Step 5 added **BND 0.0000**.
+**BND 0.0007473851** across four live DeepSeek Flash requests:
+
+- Phase 1: 446 in / 92 out, peak rate — **BND 0.0003152837**.
+- Step 6: 2,071 in / 385 out over three turns, off-peak — **BND 0.0004321014**.
+
+Reasoning tokens: 0 in all four requests, so nothing to double-bill. Every other test mocks the HTTP layer; documentation pages were fetched free.
 
 ## Phase 1 gate status
 
 | Requirement | Status |
 |---|---|
-| Atlas chat works live | ✅ one live Flash conversation, thinking off, cost recorded |
-| Costs recorded correctly | ✅ reasoning tokens counted, not double-billed; ledger row verified |
-| Budget engine tests pass | ✅ |
+| Atlas chat works live | ✅ three UI-driven Flash turns, thinking off, under a BND 0.02 cap |
+| Costs recorded correctly | ✅ reasoning tokens counted, not double-billed; per-turn records match the price sheet by hand |
+| Budget engine tests pass | ✅ 92 backend tests, all HTTP mocked |
 | Other agents enabled | ⛔ correctly none |
 | Audit log + emergency stop | ✅ append-only with hash chain; global stop and per-agent pause enforced pre-spend |
+| Live spend inside the cap | ✅ BND 0.0004321014 of 0.02 (2.2%), no open reservations |

@@ -114,10 +114,17 @@ def test_stream_endpoint_emits_sse_events(tmp_path) -> None:
     ]
     types = [event["type"] for event in events]
     assert types[0] == "routing"
+    # The UI reads the nested object; a flat-only event left the chat bubble
+    # with no routing chip and no token/cost footer.
+    assert events[0]["routing"]["model"] == "deepseek-flash"
+    assert events[0]["routing"]["thinking"] is False
+    assert events[0]["routing"]["reason"]
+    assert events[0]["model"] == "deepseek-flash"
     assert "delta" in types
     assert types[-1] == "done"
     assert events[-1]["reply"] == "Atlas here."
     assert events[-1]["cost_bnd"] > 0
+    assert events[-1]["routing"]["model"] == "deepseek-flash"
 
 
 def test_missing_key_returns_503_without_leaking_anything(tmp_path) -> None:

@@ -51,7 +51,9 @@ function routingLabel(routing?: Routing): string {
   return `${routing.model} · thinking ${effort}`;
 }
 
-const money = (value: number) => value.toFixed(4);
+/** Four decimals hide the difference between sub-cent turns, so show six
+ *  below a cent: 0.000216 reads as a real number, not 0.0002. */
+const money = (value: number) => (value < 0.01 ? value.toFixed(6) : value.toFixed(4));
 
 export default function App() {
   const [messages, setMessages] = useState<Message[]>([]);

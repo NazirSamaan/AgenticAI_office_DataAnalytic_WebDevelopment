@@ -246,7 +246,15 @@ class AtlasService:
                 complexity=complexity, task_kind=task_kind, critical=critical
             )
             cid, messages = self._start(message, conversation_id)
-            yield {"type": "routing", "conversation_id": cid, **decision.as_dict()}
+            yield {
+                "type": "routing",
+                "conversation_id": cid,
+                # Flat fields for simple consumers, plus the nested object the
+                # UI renders. Without the nested copy the chat bubble had no
+                # routing chip and never showed tokens or cost.
+                **decision.as_dict(),
+                "routing": decision.as_dict(),
+            }
 
             text_parts: list[str] = []
             reasoning_parts: list[str] = []

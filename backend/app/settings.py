@@ -48,6 +48,9 @@ class Settings(BaseSettings):
     # Kill switch for anything that would cost money. Also settable per-run as
     # NEXUS_DISABLE_PAID_CALLS=1, which is what smoke tests should use.
     nexus_disable_paid_calls: bool = False
+    # Tighten the monthly hard cap for a single run (e.g. 0.02 for a live test).
+    # It can only lower the configured cap; the loader rejects anything higher.
+    nexus_hard_cap_bnd: float | None = None
 
     @property
     def db_path(self) -> Path:
