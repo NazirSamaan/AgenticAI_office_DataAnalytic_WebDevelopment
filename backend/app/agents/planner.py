@@ -252,7 +252,9 @@ class AtlasPlanner:
         *,
         max_cost_bnd: float | None = None,
     ) -> dict[str, Any]:
-        decision = self.router.route(complexity="standard", task_kind="review")
+        # Same reasoning-budget constraint as review_evidence: keep the JSON
+        # output inside max_tokens by not spending it on thinking.
+        decision = self.router.route(complexity="routine", task_kind="review")
         prompt = self._review_prompt(objective, results)
         before = self.budget.snapshot().month_spend_bnd
         data, response = await self.llm.complete_json(
@@ -309,6 +311,75 @@ class AtlasPlanner:
         if project_context:
             lines.extend(["", "Shared project memory (may be incomplete):", project_context])
         return "\n".join(lines)
+
+    async def review_evidence(
+        self,
+        objective: str,
+        acceptance: list[str],
+        evidence: str,
+        *,
+        label: str,
+        covered_chars: int,
+        total_chars: int,
+        file_names: list[str],
+    ) -> dict[str, Any]:
+        """Review one bounded evidence block built from real files on disk."""
+        # Structured judgment over supplied evidence does not need a reasoning
+        # pass, and reasoning tokens are billed inside max_tokens (observed
+        # live: a 2 600-token review produced truncated JSON and a repair call).
+        decision = self.router.route(complexity="routine", task_kind="review")
+        lines = [
+            "You are reviewing files that were actually written to disk for this objective.",
+            objective.strip(),
+            "",
+            f"Evidence block: {label}",
+            f"Coverage: {covered_chars} of {total_chars} delivered characters.",
+            "Files represented in this block: " + (", ".join(file_names) or "(none)"),
+            "",
+            "Acceptance criteria:",
+        ]
+        lines.extend(f"- {item}" for item in acceptance or ["(none supplied)"])
+        lines.extend(
+            [
+                "",
+                "Rules:",
+                "- Judge only the evidence below. Do not assume content you cannot see.",
+                "- If coverage is incomplete, state that limitation in the summary and",
+                "  never return verdict 'pass'.",
+                "- verdict 'pass' only when the visible work satisfies the acceptance criteria.",
+                "- Return json only: {verdict, summary, findings:[{task_index, issue, required_fix}]}.",
+                "",
+                "--- BEGIN EVIDENCE ---",
+                evidence,
+                "--- END EVIDENCE ---",
+            ]
+        )
+        before = self.budget.snapshot().month_spend_bnd
+        data, response = await self.llm.complete_json(
+            schema=REVIEW_SCHEMA,
+            agent=self.profile.name,
+            messages=[
+                {"role": "system", "content": self.profile.build_system_prompt()},
+                {"role": "user", "content": "\n".join(lines)},
+            ],
+            max_tokens=self.max_output_tokens,
+            model=decision.model,
+            thinking=decision.thinking,
+            reasoning_effort=decision.reasoning_effort,
+            routing_reason=decision.reason,
+        )
+        spent = round(max(0.0, self.budget.snapshot().month_spend_bnd - before), 10)
+        data["findings"] = list(data.get("findings") or [])[:MAX_REVIEW_FINDINGS]
+        return {
+            "review": data,
+            "reviewer": {
+                "model": response.model,
+                "prompt_tokens": response.usage.prompt_tokens,
+                "completion_tokens": response.usage.completion_tokens,
+                "cost_bnd": spent,
+                "routing_reason": decision.reason,
+            },
+        }
 
     def _review_prompt(self, objective: str, results: list[Mapping[str, Any]]) -> str:
         lines = [

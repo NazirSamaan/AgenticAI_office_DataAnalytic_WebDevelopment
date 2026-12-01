@@ -14,6 +14,7 @@ import logging
 import mimetypes
 from contextlib import asynccontextmanager
 from datetime import datetime
+from pathlib import Path
 from typing import Literal
 
 import httpx
@@ -39,6 +40,7 @@ from app.messaging import MessageStore
 from app.orchestrator.engine import Orchestrator
 from app.orchestrator.objectives import ObjectiveService
 from app.orchestrator.registry import AgentRegistry
+from app.orchestrator.reviewer import DeliverableReviewer
 from app.orchestrator.tasks import STATUSES as TASK_STATUSES
 from app.orchestrator.tasks import TaskStore
 from app.orchestrator.worker import OrchestrationWorker
@@ -133,6 +135,11 @@ class ObjectiveRequest(BaseModel):
     max_cost_bnd: float | None = Field(default=None, gt=0)
     name: str | None = Field(default=None, max_length=120)
     urgent: bool = False
+
+
+class ProjectReviewRequest(BaseModel):
+    max_cost_bnd: float | None = Field(default=None, gt=0, le=2)
+    expected_hashes: dict[str, str] | None = None
 
 
 def configure_logging(level: str) -> None:
@@ -297,26 +304,33 @@ def create_app(
             audit=audit,
             projects=projects,
         )
+        deliverables_dir: Path = settings.nexus_deliverables_dir or (
+            REPO_ROOT / "data" / "projects"
+        )
+        planner = (
+            AtlasPlanner(
+                llm=llm,
+                profile=profile,
+                models_cfg=models_cfg,
+                budget_cfg=budget_cfg,
+                budget=budget,
+                router=router,
+                max_tasks=orchestrator_cfg.max_plan_tasks,
+                max_output_tokens=orchestrator_cfg.planner_max_tokens,
+            )
+            if llm is not None
+            else None
+        )
         objectives = (
             ObjectiveService(
-                planner=AtlasPlanner(
-                    llm=llm,
-                    profile=profile,
-                    models_cfg=models_cfg,
-                    budget_cfg=budget_cfg,
-                    budget=budget,
-                    router=router,
-                    max_tasks=orchestrator_cfg.max_plan_tasks,
-                    max_output_tokens=orchestrator_cfg.planner_max_tokens,
-                ),
+                planner=planner,  # type: ignore[arg-type]
                 tasks=tasks,
                 projects=projects,
                 orchestrator=orchestrator,
                 budget=budget,
                 scheduler=scheduler,
                 audit=audit,
-                deliverables_dir=settings.nexus_deliverables_dir
-                or (REPO_ROOT / "data" / "projects"),
+                deliverables_dir=deliverables_dir,
                 allowed_agents=orchestrator.agents,
                 max_cost_bnd_cap=orchestrator_cfg.max_objective_cost_bnd,
                 max_review_rounds=orchestrator_cfg.max_review_rounds,
@@ -324,7 +338,18 @@ def create_app(
                 plan_task_max_tokens=orchestrator_cfg.plan_task_max_tokens,
                 llm=llm,
             )
-            if llm is not None and orchestrator.agents
+            if planner is not None and orchestrator.agents
+            else None
+        )
+        reviewer = (
+            DeliverableReviewer(
+                planner=planner,
+                projects=projects,
+                tasks=tasks,
+                deliveries_dir=deliverables_dir,
+                audit=audit,
+            )
+            if planner is not None
             else None
         )
 
@@ -347,6 +372,7 @@ def create_app(
         app.state.orchestrator = orchestrator
         app.state.worker = worker
         app.state.objectives = objectives
+        app.state.reviewer = reviewer
         app.state.orchestrator_cfg = orchestrator_cfg
         app.state.orchestration_cfg = orchestration_cfg
         app.state.scheduler = scheduler
@@ -678,6 +704,24 @@ def create_app(
             "tasks": request.app.state.tasks.list(project_id=project_id, limit=200),
             "messages": request.app.state.messaging.list(project_id, limit=50),
         }
+
+    @app.post("/api/projects/{project_id}/review")
+    async def review_project_files(
+        request: Request, project_id: str, body: ProjectReviewRequest
+    ) -> dict:
+        reviewer: DeliverableReviewer | None = request.app.state.reviewer
+        if reviewer is None:
+            raise HTTPException(
+                status_code=503,
+                detail="No reviewer is available: DEEPSEEK_API_KEY is missing.",
+            )
+        if request.app.state.projects.get(project_id) is None:
+            raise HTTPException(status_code=404, detail="Unknown project")
+        return await reviewer.review_project(
+            project_id,
+            expected_hashes=body.expected_hashes,
+            max_cost_bnd=body.max_cost_bnd,
+        )
 
     @app.post("/api/projects/{project_id}/memory")
     async def add_memory(

@@ -8,6 +8,7 @@ directory.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import sqlite3
 from dataclasses import dataclass
@@ -53,6 +54,7 @@ from app.messaging import MessageStore
 from app.orchestrator.engine import Orchestrator
 from app.orchestrator.objectives import ObjectiveService
 from app.orchestrator.registry import AgentRegistry
+from app.orchestrator.reviewer import DeliverableReviewer
 from app.orchestrator.runner import TaskOutcome
 from app.orchestrator.tasks import TaskStore
 from app.orchestrator.worker import OrchestrationWorker
@@ -174,7 +176,7 @@ class ScriptedLLM:
         )
         if "Return json only, matching this schema" in text:
             content = json.dumps(self.plan if self.plan is not None else {})
-        elif "Review the delivered work" in text:
+        elif "Review the delivered work" in text or "You are reviewing files" in text:
             if self.broken_reviews > 0:
                 self.broken_reviews -= 1
                 content = '{"verdict": "pa'  # truncated JSON, forces one repair
@@ -1303,3 +1305,244 @@ async def test_cumulative_test_spend_guard_blocks_before_the_network(
 
     assert error.value.reason == "test_cumulative_cap"
     assert calls == []
+
+
+# --------------------------------------------------------------------------- #
+# Step 12: evidence-based reviewer of real files
+# --------------------------------------------------------------------------- #
+def add_completed_deliverable(
+    stack: Stack,
+    tmp_path: Path,
+    project_id: str,
+    subject: str,
+    body: str,
+    *,
+    description: str = "",
+    filename: str | None = None,
+) -> tuple[dict[str, Any], Path]:
+    task = stack.tasks.create(
+        subject=subject, description=description, assignee="stub_a", project_id=project_id
+    )
+    claimed = stack.tasks.claim()
+    assert claimed is not None and claimed["id"] == task["id"]
+    stack.tasks.complete(task["id"], output=body)
+    folder = tmp_path / "deliverables" / project_id
+    folder.mkdir(parents=True, exist_ok=True)
+    name = filename or f"{subject.lower().replace(' ', '-')}.md"
+    path = folder / name
+    path.write_text(
+        f"# {subject}\n\n- task id: {task['id']}\n- owner: stub_a\n\n{body}\n",
+        encoding="utf-8",
+    )
+    return task, path
+
+
+def make_reviewer(stack: Stack, tmp_path: Path) -> DeliverableReviewer:
+    return DeliverableReviewer(
+        planner=stack.planner,
+        projects=stack.projects,
+        tasks=stack.tasks,
+        deliveries_dir=tmp_path / "deliverables",
+        audit=stack.audit,
+    )
+
+
+async def test_reviewer_reads_the_complete_file_and_acceptance_criteria(
+    tmp_path: Path, db_path: Path
+) -> None:
+    scripted = ScriptedLLM()
+    stack = build_stack(db_path, handler=scripted.handler)
+    project = stack.projects.create(objective="requirements + checklist")
+    body = "A" * 1500 + " TAIL-MARKER-AT-END"
+    add_completed_deliverable(
+        stack,
+        tmp_path,
+        project["id"],
+        "Requirements",
+        body,
+        description="Acceptance criteria:\n- Show monthly kWh totals",
+    )
+    reviewer = make_reviewer(stack, tmp_path)
+
+    result = await reviewer.review_project(project["id"])
+    await stack.aclose()
+
+    assert result["verdict"] == "pass"
+    assert result["evidence"]["complete"] is True
+    assert len(result["evidence"]["files"]) == 1
+    assert len(result["evidence"]["files"][0]["sha256"]) == 64
+    raw = sorted((tmp_path / "deliverables" / project["id"]).glob("*.md"))[0].read_bytes()
+    assert result["evidence"]["files"][0]["sha256"] == hashlib.sha256(raw).hexdigest()
+    prompts = [
+        "\n".join(str(m.get("content") or "") for m in call["messages"])
+        for call in scripted.calls
+    ]
+    assert any("TAIL-MARKER-AT-END" in prompt for prompt in prompts)
+    assert any("Show monthly kWh totals" in prompt for prompt in prompts)
+    review_calls = [
+        call for call in scripted.calls
+        if any("You are reviewing files" in str(m.get("content") or "") for m in call["messages"])
+    ]
+    assert review_calls and all(call["thinking"] == {"type": "disabled"} for call in review_calls)
+    assert result["reviewer"]["cost_bnd"] > 0
+
+
+async def test_reviewer_handles_oversized_deliverables_block_by_block(
+    tmp_path: Path, db_path: Path
+) -> None:
+    scripted = ScriptedLLM()
+    stack = build_stack(db_path, handler=scripted.handler)
+    project = stack.projects.create(objective="large deliverables")
+    add_completed_deliverable(
+        stack, tmp_path, project["id"], "Doc A", "A" * 15000, filename="a.md"
+    )
+    add_completed_deliverable(
+        stack, tmp_path, project["id"], "Doc B", "B" * 15000, filename="b.md"
+    )
+    reviewer = make_reviewer(stack, tmp_path)
+
+    result = await reviewer.review_project(project["id"])
+    await stack.aclose()
+
+    assert result["evidence"]["blocks"] == 2
+    assert result["evidence"]["blocks_reviewed"] == 2
+    assert result["evidence"]["complete"] is True
+    assert result["evidence"]["reviewed_chars"] == result["evidence"]["total_chars"]
+    assert len(scripted.calls) == 2
+    assert result["verdict"] == "pass"
+
+
+async def test_missing_file_prevents_approval_and_spend(
+    tmp_path: Path, db_path: Path
+) -> None:
+    scripted = ScriptedLLM()
+    stack = build_stack(db_path, handler=scripted.handler)
+    project = stack.projects.create(objective="missing file")
+    task = stack.tasks.create(subject="Requirements", assignee="stub_a", project_id=project["id"])
+    assert stack.tasks.claim()["id"] == task["id"]
+    stack.tasks.complete(task["id"], output="some output")
+    reviewer = make_reviewer(stack, tmp_path)
+
+    result = await reviewer.review_project(project["id"])
+    await stack.aclose()
+
+    assert result["verdict"] == "needs_revision"
+    assert result["forced"] is True
+    assert result["evidence"]["complete"] is False
+    assert result["evidence"]["limitations"]
+    assert scripted.calls == [], "no paid review on incomplete evidence"
+
+
+async def test_hash_mismatch_is_rejected(tmp_path: Path, db_path: Path) -> None:
+    scripted = ScriptedLLM()
+    stack = build_stack(db_path, handler=scripted.handler)
+    project = stack.projects.create(objective="hash check")
+    _, path = add_completed_deliverable(
+        stack, tmp_path, project["id"], "Doc", "complete body " * 20
+    )
+    reviewer = make_reviewer(stack, tmp_path)
+
+    result = await reviewer.review_project(
+        project["id"], expected_hashes={path.name: "0" * 64}
+    )
+    await stack.aclose()
+
+    assert result["verdict"] == "needs_revision"
+    assert result["forced"] is True
+    assert any("hash mismatch" in finding["issue"] for finding in result["findings"])
+    assert scripted.calls == []
+
+
+async def test_identifier_inconsistency_is_rejected(
+    tmp_path: Path, db_path: Path
+) -> None:
+    scripted = ScriptedLLM()
+    stack = build_stack(db_path, handler=scripted.handler)
+    project = stack.projects.create(objective="id check")
+    add_completed_deliverable(
+        stack,
+        tmp_path,
+        project["id"],
+        "Requirements",
+        "## Functional\n\n| ID | Requirement |\n|---|---|\n| FR-01 | Show kWh |",
+        filename="requirements.md",
+    )
+    add_completed_deliverable(
+        stack,
+        tmp_path,
+        project["id"],
+        "Checklist",
+        "## QA\n\n| ID | Req | Check |\n|---|---|---|\n| QA-01 | FR-99 | Missing requirement |",
+        filename="checklist.md",
+    )
+    reviewer = make_reviewer(stack, tmp_path)
+
+    result = await reviewer.review_project(project["id"])
+    await stack.aclose()
+
+    assert result["verdict"] == "needs_revision"
+    assert result["forced"] is True
+    assert any("FR-99" in finding["issue"] for finding in result["findings"])
+    assert scripted.calls == []
+
+
+async def test_review_cannot_pass_when_one_block_fails(
+    tmp_path: Path, db_path: Path
+) -> None:
+    calls = {"review": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content)
+        text = "\n".join(
+            str(m.get("content") or "") for m in payload.get("messages") or []
+        )
+        if "You are reviewing files" in text:
+            calls["review"] += 1
+            if calls["review"] == 1:
+                return httpx.Response(200, json=completion(json.dumps(REVIEW_PASS)))
+            return httpx.Response(200, json=completion('{"verdict": "pa'))
+        return httpx.Response(200, json=completion("unexpected"))
+
+    stack = build_stack(db_path, handler=handler)
+    project = stack.projects.create(objective="partial review")
+    add_completed_deliverable(
+        stack, tmp_path, project["id"], "Doc A", "A" * 15000, filename="a.md"
+    )
+    add_completed_deliverable(
+        stack, tmp_path, project["id"], "Doc B", "B" * 15000, filename="b.md"
+    )
+    reviewer = make_reviewer(stack, tmp_path)
+
+    result = await reviewer.review_project(project["id"])
+    await stack.aclose()
+
+    assert result["verdict"] == "needs_revision"
+    assert result["evidence"]["complete"] is False
+    assert result["evidence"]["limitations"]
+    assert "Incomplete review" in result["summary"]
+    assert result["findings"][0]["issue"].startswith("Review did not cover")
+    assert result["reviewer"]["cost_bnd"] > 0, "failed review calls still cost money"
+    assert any("could not be reviewed" in item for item in result["evidence"]["limitations"])
+
+
+async def test_review_cost_cap_stops_further_blocks(
+    tmp_path: Path, db_path: Path
+) -> None:
+    scripted = ScriptedLLM()
+    stack = build_stack(db_path, handler=scripted.handler)
+    project = stack.projects.create(objective="cost capped review")
+    add_completed_deliverable(
+        stack, tmp_path, project["id"], "Doc A", "A" * 15000, filename="a.md"
+    )
+    add_completed_deliverable(
+        stack, tmp_path, project["id"], "Doc B", "B" * 15000, filename="b.md"
+    )
+    reviewer = make_reviewer(stack, tmp_path)
+
+    result = await reviewer.review_project(project["id"], max_cost_bnd=1e-9)
+    await stack.aclose()
+
+    assert result["verdict"] == "needs_revision"
+    assert result["evidence"]["complete"] is False
+    assert any("cost cap" in item for item in result["evidence"]["limitations"])
+    assert len(scripted.calls) == 1
