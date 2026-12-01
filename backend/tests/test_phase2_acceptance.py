@@ -55,6 +55,17 @@ from app.orchestrator.engine import Orchestrator
 from app.orchestrator.objectives import ObjectiveService
 from app.orchestrator.registry import AgentRegistry
 from app.orchestrator.reviewer import DeliverableReviewer
+from app.structured import (
+    StructuredError,
+    parse_checklist_cases,
+    parse_requirement_statements,
+    render_checklist,
+    render_matrix,
+    render_requirements,
+    repair_legacy_checklist,
+    validate_checklist,
+    validate_requirements,
+)
 from app.orchestrator.runner import AgentTaskRunner, TaskOutcome
 from app.orchestrator.tasks import TaskStore
 from app.orchestrator.worker import OrchestrationWorker
@@ -1666,6 +1677,48 @@ MATRIX_DOC = """## Traceability
 | FR-02 | Show cost for the selected period | QA-02 |
 """
 
+REQUIREMENTS_JSON: dict[str, Any] = {
+    "title": "Household Electricity Dashboard Requirements",
+    "requirements": [
+        {
+            "id": "FR-01",
+            "title": "Current and historical kWh",
+            "statement": "The dashboard shall show current and historical kWh.",
+            "category": "functional",
+        },
+        {
+            "id": "FR-02",
+            "title": "Cost for selected period",
+            "statement": "The dashboard shall show the cost for the selected period.",
+            "category": "functional",
+        },
+    ],
+    "assumptions": ["Readings are supplied by a local gateway."],
+    "out_of_scope": ["Billing and payments."],
+}
+
+CHECKLIST_JSON: dict[str, Any] = {
+    "title": "QA Checklist - Household Electricity Dashboard",
+    "test_cases": [
+        {
+            "id": "TC-01",
+            "requirement_ids": ["FR-01"],
+            "title": "Verify displayed kWh",
+            "preconditions": "Dashboard loaded with readings",
+            "steps": ["Compare the displayed kWh with the meter"],
+            "expected_result": "Values match the meter reading",
+        },
+        {
+            "id": "TC-02",
+            "requirement_ids": ["FR-02"],
+            "title": "Verify cost calculation",
+            "preconditions": "Tariff configured",
+            "steps": ["Select a period", "Check the displayed cost"],
+            "expected_result": "Cost equals kWh times the tariff",
+        },
+    ],
+}
+
 PLAN_ARTIFACTS: dict[str, Any] = {
     "objective": "requirements + checklist + matrix",
     "summary": "Three consistent documents from one canonical requirements set.",
@@ -1799,13 +1852,10 @@ async def test_objective_enforces_artifact_order_and_canonical_ids(
             return httpx.Response(200, json=completion(json.dumps(REVIEW_PASS)))
         if "Delegated task: Requirements" in text:
             prompts.append(text)
-            return httpx.Response(200, json=completion(REQUIREMENTS_DOC))
+            return httpx.Response(200, json=completion(json.dumps(REQUIREMENTS_JSON)))
         if "Delegated task: Checklist" in text:
             prompts.append(text)
-            return httpx.Response(200, json=completion(CHECKLIST_DOC))
-        if "Delegated task: Matrix" in text:
-            prompts.append(text)
-            return httpx.Response(200, json=completion(MATRIX_DOC))
+            return httpx.Response(200, json=completion(json.dumps(CHECKLIST_JSON)))
         return httpx.Response(200, json=completion("unexpected"))
 
     stack = build_stack(db_path, handler=handler)
@@ -1829,11 +1879,11 @@ async def test_objective_enforces_artifact_order_and_canonical_ids(
     assert by_kind["checklist"]["id"] in by_kind["matrix"]["dependencies"]
 
     checklist_prompt = next(p for p in prompts if "Delegated task: Checklist" in p)
-    matrix_prompt = next(p for p in prompts if "Delegated task: Matrix" in p)
     assert "CANONICAL REQUIREMENT IDs" in checklist_prompt
     assert "FR-01" in checklist_prompt and "FR-02" in checklist_prompt
-    assert "CANONICAL REQUIREMENT IDs" in matrix_prompt
-    assert "Show current and historical kWh" in matrix_prompt
+    matrix_task = by_kind["matrix"]
+    assert "FR-01" in matrix_task["output"] and "TC-01" in matrix_task["output"]
+    assert matrix_task["model"] == "deterministic"
 
 
 async def test_inconsistent_artifacts_skip_the_paid_review(db_path: Path) -> None:
@@ -1852,13 +1902,11 @@ async def test_inconsistent_artifacts_skip_the_paid_review(db_path: Path) -> Non
             review_calls["count"] += 1
             return httpx.Response(200, json=completion(json.dumps(REVIEW_PASS)))
         if "Delegated task: Requirements" in text:
-            return httpx.Response(200, json=completion(REQUIREMENTS_DOC))
+            return httpx.Response(200, json=completion(json.dumps(REQUIREMENTS_JSON)))
         if "Delegated task: Checklist" in text:
-            return httpx.Response(
-                200, json=completion(CHECKLIST_DOC.replace("FR-02", "FR-99"))
-            )
-        if "Delegated task: Matrix" in text:
-            return httpx.Response(200, json=completion(MATRIX_DOC))
+            bad = json.loads(json.dumps(CHECKLIST_JSON))
+            bad["test_cases"][1]["requirement_ids"] = ["FR-99"]
+            return httpx.Response(200, json=completion(json.dumps(bad)))
         return httpx.Response(200, json=completion("unexpected"))
 
     stack = build_stack(db_path, handler=handler)
@@ -1869,7 +1917,7 @@ async def test_inconsistent_artifacts_skip_the_paid_review(db_path: Path) -> Non
 
     assert result["status"] == "needs_attention"
     assert result["validation"]["valid"] is False
-    assert any("FR-99" in issue for issue in result["validation"]["issues"])
+    assert result["validation"]["issues"], "an empty/failed checklist is reported"
     assert result["review"] is None
     assert review_calls["count"] == 0, "no paid review on inconsistent artifacts"
 
@@ -1878,3 +1926,102 @@ def test_runner_prompt_requires_test_case_table_rows() -> None:
     prompt = AgentTaskRunner._prompt({"subject": "checklist", "description": ""})
     assert "own table row" in prompt
     assert "never define an ID only in prose" in prompt
+
+
+# --------------------------------------------------------------------------- #
+# Step 15: structured JSON -> deterministic Markdown
+# --------------------------------------------------------------------------- #
+def test_structured_requirements_validation_and_rendering() -> None:
+    title, requirements, assumptions, out_of_scope = validate_requirements(REQUIREMENTS_JSON)
+    assert [item.id for item in requirements] == ["FR-01", "FR-02"]
+    markdown = render_requirements(title, requirements, assumptions, out_of_scope)
+    parsed = parse_requirement_statements(markdown)
+    assert [item[0] for item in parsed] == ["FR-01", "FR-02"]
+    assert "## Assumptions" in markdown and "## Out of scope" in markdown
+
+    missing = json.loads(json.dumps(REQUIREMENTS_JSON))
+    del missing["requirements"][0]["statement"]
+    with pytest.raises(StructuredError):
+        validate_requirements(missing)
+
+    duplicate = json.loads(json.dumps(REQUIREMENTS_JSON))
+    duplicate["requirements"][1]["id"] = "FR-01"
+    with pytest.raises(StructuredError):
+        validate_requirements(duplicate)
+
+
+def test_structured_checklist_validation_and_one_row_per_case() -> None:
+    known = ["FR-01", "FR-02"]
+    title, cases = validate_checklist(CHECKLIST_JSON, known)
+    assert [case.id for case in cases] == ["TC-01", "TC-02"]
+    markdown = render_checklist(title, cases)
+    parsed = parse_checklist_cases(markdown)
+    assert [case.id for case in parsed] == ["TC-01", "TC-02"]
+    data_rows = [line for line in markdown.splitlines() if line.startswith("| TC-")]
+    assert len(data_rows) == len(cases), "exactly one row per valid test case"
+
+    invalid = json.loads(json.dumps(CHECKLIST_JSON))
+    invalid["test_cases"][1]["requirement_ids"] = ["FR-99"]
+    with pytest.raises(StructuredError):
+        validate_checklist(invalid, known)
+
+    duplicate = json.loads(json.dumps(CHECKLIST_JSON))
+    duplicate["test_cases"][1]["id"] = "TC-01"
+    with pytest.raises(StructuredError):
+        validate_checklist(duplicate, known)
+
+    missing = json.loads(json.dumps(CHECKLIST_JSON))
+    del missing["test_cases"][0]["expected_result"]
+    with pytest.raises(StructuredError):
+        validate_checklist(missing, known)
+
+
+def test_markdown_special_characters_do_not_break_tables() -> None:
+    title, cases = validate_checklist(CHECKLIST_JSON, ["FR-01", "FR-02"])
+    cases[0].title = "pipe | and\nnewline"
+    cases[0].steps = ["first | step", "second\nline"]
+    markdown = render_checklist(title, cases)
+    rows = [line for line in markdown.splitlines() if line.startswith("| TC-")]
+    assert len(rows) == 2
+    assert "\\|" in markdown
+    assert parse_checklist_cases(markdown)[0].requirement_ids == ["FR-01"]
+
+
+def test_deterministic_matrix_from_delivered_ids() -> None:
+    req_title, reqs, assumptions, out = validate_requirements(REQUIREMENTS_JSON)
+    req_text = render_requirements(req_title, reqs, assumptions, out)
+    check_title, cases = validate_checklist(CHECKLIST_JSON, ["FR-01", "FR-02"])
+    check_text = render_checklist(check_title, cases)
+    matrix = render_matrix(parse_requirement_statements(req_text), parse_checklist_cases(check_text))
+    assert "| FR-01 |" in matrix and "TC-01" in matrix
+    assert "| FR-02 |" in matrix and "TC-02" in matrix
+    assert "Coverage: 2/2 requirements" in matrix
+    assert matrix.count("| FR-") == 2
+    assert "Verification method" in matrix and "Status" in matrix
+    assert "## Gaps" in matrix and "None." in matrix
+
+
+def test_repair_recovers_a_prose_only_boundary_case() -> None:
+    text = """# QA Checklist
+
+| TC ID | Req | Precondition | Steps | Expected result | Pass/Fail | Notes |
+|---|---|---|---|---|---|---|
+| TC-01 | FR-01 | Logged in | Open dashboard | Value shown | ☐ | |
+
+**Boundary:** plus **TC-02 (FR-02, meter offline)** -> dashboard shows offline state, no stale value: ☐
+"""
+    repaired, added = repair_legacy_checklist(text, ["FR-01", "FR-02"])
+    assert added == ["TC-02"]
+    cases = parse_checklist_cases(repaired)
+    assert [case.id for case in cases] == ["TC-01", "TC-02"]
+    assert cases[1].requirement_ids == ["FR-02"]
+    assert "offline state" in cases[1].expected_result
+    rows = [line for line in repaired.splitlines() if line.startswith("| TC-")]
+    assert len(rows) == 2
+    assert "| Pass/Fail | Notes |" in repaired
+    assert "## How to run these checks" in repaired
+
+    matrix = render_matrix(
+        [("FR-01", "Value shown"), ("FR-02", "Offline state")], cases
+    )
+    assert "TC-02" in matrix

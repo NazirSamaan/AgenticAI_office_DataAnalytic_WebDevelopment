@@ -17,6 +17,18 @@ from app.llm.client import LLMService
 from app.llm.router import ModelRouter
 from app.orchestrator.tasks import TaskStore
 from app.projects import ProjectStore
+from app.structured import (
+    CHECKLIST_SCHEMA,
+    REQUIREMENTS_SCHEMA,
+    StructuredError,
+    parse_checklist_cases,
+    parse_requirement_statements,
+    render_checklist,
+    render_matrix,
+    render_requirements,
+    validate_checklist,
+    validate_requirements,
+)
 
 
 @dataclass(frozen=True)
@@ -61,11 +73,6 @@ class AgentTaskRunner:
         self.agent = profile.name
 
     async def run(self, task: Mapping[str, Any]) -> TaskOutcome:
-        decision = self.router.route(
-            complexity=str(task.get("complexity") or "standard"),
-            task_kind=str(task.get("kind") or "task"),
-            critical=bool(task.get("critical")),
-        )
         messages = [
             {"role": "system", "content": self._system_prompt(task)},
             {"role": "user", "content": self._prompt(task)},
@@ -73,6 +80,20 @@ class AgentTaskRunner:
         upstream = self._upstream(task)
         if upstream:
             messages[1]["content"] = f"{messages[1]['content']}\n\n{upstream}"
+
+        artifact = task.get("artifact")
+        if artifact == "requirements":
+            return await self._requirements(task, messages)
+        if artifact == "checklist":
+            return await self._checklist(task, messages)
+        if artifact == "matrix":
+            return self._matrix(task)
+
+        decision = self.router.route(
+            complexity=str(task.get("complexity") or "standard"),
+            task_kind=str(task.get("kind") or "task"),
+            critical=bool(task.get("critical")),
+        )
         max_tokens = int(task.get("max_output_tokens") or self.profile.max_tokens)
         response = await self.llm.complete(
             agent=self.profile.name,
@@ -95,6 +116,125 @@ class AgentTaskRunner:
             routing_reason=decision.reason,
             finish_reason=response.finish_reason or "",
         )
+
+    # ------------------------------------------------------------------ #
+    # structured artifacts: JSON in, deterministic Markdown out
+    # ------------------------------------------------------------------ #
+    async def _requirements(
+        self, task: Mapping[str, Any], messages: list[dict[str, Any]]
+    ) -> TaskOutcome:
+        decision = self.router.route(
+            complexity=str(task.get("complexity") or "routine"),
+            task_kind="requirements",
+            critical=bool(task.get("critical")),
+        )
+        data, response = await self.llm.complete_json(
+            schema=REQUIREMENTS_SCHEMA,
+            agent=self.profile.name,
+            messages=messages,
+            max_tokens=int(task.get("max_output_tokens") or self.profile.max_tokens),
+            model=decision.model,
+            thinking=decision.thinking,
+            reasoning_effort=decision.reasoning_effort,
+            critical=bool(task.get("critical")),
+            routing_reason=decision.reason,
+            task_id=str(task["id"]),
+        )
+        title, requirements, assumptions, out_of_scope = validate_requirements(data)
+        return TaskOutcome(
+            output=render_requirements(title, requirements, assumptions, out_of_scope),
+            cost_bnd=response.cost_bnd,
+            prompt_tokens=response.usage.prompt_tokens,
+            completion_tokens=response.usage.completion_tokens,
+            reasoning_tokens=response.usage.reasoning_tokens,
+            model=response.model,
+            routing_reason=decision.reason,
+            finish_reason=response.finish_reason or "",
+        )
+
+    async def _checklist(
+        self, task: Mapping[str, Any], messages: list[dict[str, Any]]
+    ) -> TaskOutcome:
+        known = self._canonical_requirement_ids(task)
+        if not known:
+            raise StructuredError(
+                "checklist task has no delivered requirement IDs to reference"
+            )
+        messages = list(messages)
+        messages[1]["content"] = (
+            f"{messages[1]['content']}\n\nOnly these requirement IDs exist: "
+            + ", ".join(known)
+        )
+        decision = self.router.route(
+            complexity=str(task.get("complexity") or "routine"),
+            task_kind="checklist",
+            critical=bool(task.get("critical")),
+        )
+        data, response = await self.llm.complete_json(
+            schema=CHECKLIST_SCHEMA,
+            agent=self.profile.name,
+            messages=messages,
+            max_tokens=int(task.get("max_output_tokens") or self.profile.max_tokens),
+            model=decision.model,
+            thinking=decision.thinking,
+            reasoning_effort=decision.reasoning_effort,
+            critical=bool(task.get("critical")),
+            routing_reason=decision.reason,
+            task_id=str(task["id"]),
+        )
+        title, cases = validate_checklist(data, known)
+        return TaskOutcome(
+            output=render_checklist(title, cases),
+            cost_bnd=response.cost_bnd,
+            prompt_tokens=response.usage.prompt_tokens,
+            completion_tokens=response.usage.completion_tokens,
+            reasoning_tokens=response.usage.reasoning_tokens,
+            model=response.model,
+            routing_reason=decision.reason,
+            finish_reason=response.finish_reason or "",
+        )
+
+    def _matrix(self, task: Mapping[str, Any]) -> TaskOutcome:
+        requirement_text = self._upstream_artifact_text(task, "requirements")
+        checklist_text = self._upstream_artifact_text(task, "checklist")
+        if not requirement_text:
+            raise StructuredError("matrix task has no delivered requirements document")
+        if not checklist_text:
+            raise StructuredError("matrix task has no delivered checklist")
+        requirements = parse_requirement_statements(requirement_text)
+        cases = parse_checklist_cases(checklist_text)
+        if not requirements or not cases:
+            raise StructuredError("matrix task could not parse delivered tables")
+        return TaskOutcome(
+            output=render_matrix(requirements, cases),
+            model="deterministic",
+            routing_reason="traceability matrix generated from delivered IDs",
+            finish_reason="stop",
+        )
+
+    def _upstream_artifact_text(self, task: Mapping[str, Any], artifact: str) -> str:
+        if self.tasks is None:
+            return ""
+        queue = [str(item) for item in task.get("dependencies") or []]
+        seen: set[str] = set()
+        while queue:
+            task_id = queue.pop(0)
+            if task_id in seen:
+                continue
+            seen.add(task_id)
+            node = self.tasks.get(task_id)
+            if node is None:
+                continue
+            if node.get("artifact") == artifact and node.get("output"):
+                return str(node["output"])
+            queue.extend(str(item) for item in node.get("dependencies") or [])
+        return ""
+
+    def _canonical_requirement_ids(self, task: Mapping[str, Any]) -> list[str]:
+        text = self._upstream_artifact_text(task, "requirements")
+        if not text:
+            return []
+        return [req_id for req_id, _ in parse_requirement_statements(text)]
 
     def _upstream(self, task: Mapping[str, Any]) -> str:
         """Outputs of this task's *transitive* prerequisites, bounded.

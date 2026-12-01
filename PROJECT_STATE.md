@@ -1,7 +1,7 @@
 # PROJECT_STATE — Nexus AI Office
 
 **Owner:** Founder & Chairman (human). **CEO agent:** Atlas.
-**Last updated:** 2026-12-01 (Phase 2 Step 14 — canonical artifacts, deterministic validation, one live objective; acceptance not approved)
+**Last updated:** 2026-12-01 (Phase 2 Step 15 — structured artifacts, deterministic repair, one live review; acceptance not approved)
 **DeepSeek docs read:** 2026-12-01 — <https://api-docs.deepseek.com>
 Pages: Models & Pricing · Rate Limit & Isolation · Token & Token Usage · JSON Output · Tool Calls · Thinking Mode · Context Caching.
 
@@ -192,14 +192,34 @@ Pages: Models & Pricing · Rate Limit & Isolation · Token & Token Usage · JSON
     - **No retry was made.** Mitigation for a future run (mock-tested only): the executor/plan prompt now require every test case to be its own table row with a unique ID, never defined only in prose.
   - **Cumulative known API spend: 56 requests, BND 0.0484923616** (production 0.0007473851 + test ledgers 0.0477449765). Remaining testing cap: **BND 0.0515076384**.
   - **Sandbox:** not executable from this session; exact steps remain below. No sandbox claim is made.
+- **Step 15 — structured JSON artifacts, deterministic formatting, repaired deliverables (approved; Phase 2 still NOT approved).**
+  - **Formatting root cause.** Step 14 let the model write Markdown directly; a test case mentioned in prose never became a table row. Prompt instructions alone cannot guarantee table structure. Step 15 separates **content** (model JSON) from **formatting** (Python).
+  - **Structured artifact pipeline (`app/structured.py`).**
+    - JSON schemas for requirements (`id/title/statement/category`, assumptions, out-of-scope) and test cases (`id`, `requirement_ids`, `title`, `preconditions`, `steps`, `expected_result`).
+    - Python validation: required fields, duplicate IDs, invalid requirement references, empty steps, malformed IDs.
+    - Deterministic renderers: one table row per valid test case; pipe/newline escaping; checklist includes “How to run”, Pass/Fail and Notes columns; the matrix is generated from the **actual rendered requirement IDs and test rows** and includes Requirement summary, Verification method, Status and a Gaps section.
+    - `AgentTaskRunner` now produces requirements and checklists through `complete_json` + these renderers, and generates the matrix **without any model call** from the delivered tables.
+    - The consistency validator still gates the review; validation failure skips paid review.
+  - **Repair of the existing files (no regeneration, no model call).** `scripts/repair_deliverables.py` preserved every original in `_original/`, parsed the delivered requirement IDs, recovered the prose-only **TC-17** into exactly one table row using the fragments that were actually present (ID, FR-01, “meter offline”, expected “dashboard shows offline state, no stale value presented”), re-rendered the checklist and regenerated the matrix from the delivered IDs. Local validation: **valid, 16/16 requirements covered, 17 test cases**. Originals and new files:
+    - requirements unchanged `9b28c859…`;
+    - checklist `af8b4a96…` → **`7a7fea0afdbd32798da7ecc03aa7842fb30cebd870d5c266ab07f8387677fb19`**;
+    - matrix `5834545d…` → **`8d43ea2a2a094ed19d49ae01f72d986618bb71cec39c839d41ff114e0285acc4`**.
+  - **Automated tests: `186 passed`** (`pytest backend`, exit 0), all mocked, **BND 0.00**. New: structured requirements/checklist validation; missing fields; duplicate IDs; invalid references; exactly one row per case; pipe/newline escaping; deterministic matrix; the original TC-17 prose failure; repair round-trip; plus all existing reviewer/budget/hash tests.
+  - **One live review of the repaired files** (project `33bd5167…`, DB `data/live-step14/nexus.db`, cap BND 0.018 = prior 0.003079 + ≤0.015, review cap 0.015, Flash only).
+    - First call returned a **forced `needs_revision` at BND 0 with no model call** because the repair had dropped the task-id metadata; the repair script was fixed to preserve it, files re-repaired (still no paid request).
+    - Second call: **evidence complete 1/1 blocks, 6 824/6 824 chars**, valid structured verdict **`fail`** in 4.33 s. Atlas confirmed the content now covers 16/16 requirements, TC-17 present, no duplicate/unknown IDs, then rejected **formatting against the plan's acceptance criteria**: matrix lacked Verification method/Status columns and a Gaps section; checklist lacked Pass/Fail, Notes and “How to run”.
+    - Those formatting gaps were then fixed deterministically (renderers updated, files re-repaired) and local validation passes, but **Atlas has not reviewed the upgraded files** — no automatic paid retry was made.
+    - **Spend:** 1 paid review call, prompt **3 283**, completion **676**, reasoning **0**, **BND 0.0010865797**; DB total 0.004166; **0 open reservations**; audit chain valid (9 rows).
+  - **Cumulative known API spend: 57 requests, BND 0.0495789413** (production 0.0007473851 + test ledgers 0.0488315562). Remaining testing cap: **BND 0.0504210587**.
+  - **Sandbox:** not executable from this session; exact steps remain below. No sandbox claim is made.
 
 ## In progress
 
-- Nothing mid-change. Phase 2 acceptance is **not approved**: local validation correctly blocked a near-consistent deliverable set (one test case defined only in prose), so Atlas has not yet reviewed a fully consistent set; `workspace-write` remains unverified.
+- Nothing mid-change. Phase 2 acceptance is **not approved**: structured generation and deterministic repair work, local validation passes on the repaired files, and Atlas has produced a reliable verdict — but Atlas's verdict is `fail` on the pre-upgrade formatting, and the upgraded files have not been re-reviewed. `workspace-write` remains unverified.
 
 ## Next — after the Founder's Phase 2 decision
 
-1. **One final clean objective run** with the “one table row per test case” prompt rule (mock-tested only). Estimated < BND 0.01; needs approval. The previous run was consistent except for one prose-only test-case ID.
+1. **One approved re-review of the upgraded repaired files** (deterministic formatting now includes Verification method, Status, Gaps, Pass/Fail, Notes and “How to run”). Estimated < BND 0.003; needs approval. No regeneration is required.
 2. **`workspace-write` verification** (steps below).
 3. **Task board UI** for projects, queue, memory, messages and objective reports (endpoints already exist).
 4. **Jailed subprocess sandbox** for code execution: CPU / memory / wall-clock limits, no network.
@@ -213,14 +233,15 @@ Pages: Models & Pricing · Rate Limit & Isolation · Token & Token Usage · JSON
 - `config/schedule.yaml → cn_public_holidays` is empty: Chinese holidays for 2026 are not verified yet. Empty list only makes cost estimates slightly pessimistic (safe direction).
 - Streaming: if the API returns no usage block, the ledger records `status='estimated_usage'` using the local estimator. That is marked, never presented as exact.
 - Repo is **public**. Phase 2 commits were pushed to `origin/main` at the Founder's request in Step 13. `backend/.env` and the SQLite database are gitignored; no secrets are tracked.
-- **56 live paid requests exist:** Phase 1 + Step 6 (**BND 0.0007473851**), Step 9 (**BND 0.0160533108**), Step 10 (**BND 0.009720382**), Step 11 (**BND 0.0133466223**), Step 12 (**BND 0.0032071917**), Step 13 (**BND 0.0023380958**), Step 14 (**BND 0.0030793739**). Cumulative **BND 0.0484923616**.
+- **57 live paid requests exist:** Phase 1 + Step 6 (**BND 0.0007473851**), Step 9 (**BND 0.0160533108**), Step 10 (**BND 0.009720382**), Step 11 (**BND 0.0133466223**), Step 12 (**BND 0.0032071917**), Step 13 (**BND 0.0023380958**), Step 14 (**BND 0.0030793739**), Step 15 (**BND 0.0010865797**). Cumulative **BND 0.0495789413**.
 - **The 2-request ceiling is per process, and that is now enforced.** `app/runtime_lock.py` holds an OS file lock per data directory, so a second server cannot start against the same database. Multi-worker deployment remains unsupported.
 - **The UI does not restore history on reload.** Conversations persist in SQLite; the screen does not reload them. Cosmetic, but it is a real limitation.
 - **Audit chain limit, stated plainly:** `verify()` catches deletions and naive edits. Someone who drops the triggers *and* recomputes every hash leaves a self-consistent chain, and Phase 1 has no external anchor to catch that. A published head hash or an off-box copy would close it.
 - **Pre-existing rows in the live database:** four old user rows (ids 1, 3, 4, 5) predate the pre-flight fix. Only ids 3–5 are orphans — id 1 has an assistant reply. An earlier note called all four orphans; that was wrong by one. All four were left untouched, because rewriting history is what the audit log exists to prevent.
 - **Emergency stop is fail-safe but not fail-open-proof:** it is stored in the database, so it survives restarts. Clearing it requires a stated reason from an operator, which is audited.
-- **Deliverable consistency is now deterministic, and it blocked the last run.** The Step 14 objective produced one canonical requirements document (16 IDs), a checklist covering 16/16 requirements, and a matrix; the validator rejected the matrix citing **TC-17**, which the checklist mentions only in prose and never defines as a table row. Atlas review was correctly skipped; no paid review was spent. The prompt now requires every test case to be its own table row (mock-tested, not yet live-verified).
-- **The live reviewer works.** Step 13 reviewed all six earlier files (18 876/18 876 chars, 1/1 blocks) with thinking off and returned a valid structured `fail` based on the real content.
+- **Content and formatting are now separated.** Requirements and checklists come from validated JSON, and Markdown tables plus the traceability matrix are generated by Python. The legacy TC-17 prose-only case was recovered deterministically; local validation passes 16/16 with 17 test cases. The repaired files’ originals are preserved under `data/projects/33bd5167…/_original/`.
+- **Atlas reviewed the repaired files before the final formatting upgrade and returned `fail`** on missing matrix columns (Verification method, Status, Gaps) and checklist fields (Pass/Fail, Notes, How to run). Those were then fixed deterministically, but the upgraded files have **not** been re-reviewed (no automatic paid retry).
+- **The live reviewer works.** Step 13 and Step 15 reviewed real files with thinking off, complete coverage, and valid structured verdicts based on the actual content.
 - **The reviewer is evidence-based.** It reads real files, hashes raw bytes, refuses incomplete evidence, tracks coverage and costs one review call per 24 000-character block. It has never approved incomplete evidence.
 - **Reasoning tokens are part of `max_tokens`.** A live task spent 2 800 reasoning + 2 800 completion and returned empty; it was correctly failed. Deliverables and reviews run thinking-off; empty-output, `finish_reason=length` and truncated-JSON rules are tested.
 - **Planner/reviewer cost undercount was real and is fixed.** Costs are budget-ledger deltas; `spent_bnd == sum(ledger)` and failed-block cost capture are covered by tests.
@@ -324,6 +345,10 @@ Invoke-RestMethod http://127.0.0.1:8000/api/orchestrator/status
 .\.venv\Scripts\python.exe scripts\validate_project.py `
   "$PWD\data\live-<run>\nexus.db" <project-id>
 
+# deterministic repair of a legacy checklist/matrix (no model call; originals kept)
+.\.venv\Scripts\python.exe scripts\repair_deliverables.py `
+  "$PWD\data\projects\<project-id>"
+
 # ---- Step 12: evidence-based review of an existing project's files (PAID) ----
 # Reads data/projects/<project-id>/*.md, hashes raw bytes, refuses incomplete
 # evidence, reviews 24 000-char blocks with coverage tracking. One review call.
@@ -350,7 +375,7 @@ Invoke-RestMethod -Method Post `
 >    owner/group-only rather than world-readable.
 >
 > `.pytest_tmp/` is gitignored. `test_test_environment.py` guards both the
-> shim and the project-local basetemp. Verified with `173 passed`; run from the
+> shim and the project-local basetemp. Verified with `186 passed`; run from the
 > project root as `<.venv>\Scripts\python.exe -m pytest backend`.
 >
 > **Sandbox check the Founder can run** (this session could not select
@@ -363,7 +388,7 @@ Invoke-RestMethod -Method Post `
 > 2. Open a terminal in
 >    `C:\Users\User\OneDrive\Desktop\Documents\Default Project`.
 > 3. Run `.\\.venv\\Scripts\\python.exe -m pytest backend`.
-> 4. Expected: `173 passed`; writes only under `.pytest_tmp/` and `data/`
+> 4. Expected: `186 passed`; writes only under `.pytest_tmp/` and `data/`
 >    (both gitignored). If it fails, copy the exact
 >    `[sandbox: file access denied]` path back to me.
 >
@@ -381,18 +406,19 @@ a second server exits with a clear error.
 
 ## Cost spent so far
 
-**BND 0.0484923616** across 56 live DeepSeek Flash requests:
+**BND 0.0495789413** across 57 live DeepSeek Flash requests:
 
 - Phase 1: 446 in / 92 out, peak rate — **BND 0.0003152837**.
 - Step 6: 2,071 in / 385 out over three turns, off-peak — **BND 0.0004321014**.
-- Step 9: **25 calls, 25,086 in (9,344 hit / 15,742 miss), 16,741 out, 5,235 reasoning — BND 0.0160533108**.
-- Step 10: **11 calls, 20,314 in, 9,163 out, 3,624 reasoning — BND 0.009720382**.
-- Step 11: **10 calls, 16,881 in, 13,887 out, 6,909 reasoning — BND 0.0133466223**.
-- Step 12: **1 review call, 6,537 in, 2,600 out, 1,727 reasoning — BND 0.0032071917**.
-- Step 13: **1 review call, 7,045 in, 1,257 out, 0 reasoning — BND 0.0023380958**.
-- **Step 14: 4 calls (plan + 3 tasks), 5,125 in (384 hit / 4,741 miss), 2,788 out, 79 reasoning — BND 0.0030793739.**
+- Step 9: **25 calls, BND 0.0160533108**.
+- Step 10: **11 calls, BND 0.009720382**.
+- Step 11: **10 calls, BND 0.0133466223**.
+- Step 12: **1 review call, BND 0.0032071917**.
+- Step 13: **1 review call, BND 0.0023380958**.
+- Step 14: **4 calls, 5,125 in, 2,788 out, 79 reasoning — BND 0.0030793739**.
+- **Step 15: 1 review call, 3,283 in (384 hit / 2,899 miss), 676 out, 0 reasoning — BND 0.0010865797.**
 
-Test ledgers total **BND 0.0477449765**; production ledger **BND 0.0007473851** (4 rows, unchanged). Reasoning is inside completion and never double-billed. The cumulative testing guard reports **BND 0.0515076384** left of its 0.10 cap.
+Test ledgers total **BND 0.0488315562**; production ledger **BND 0.0007473851** (4 rows, unchanged). Reasoning is inside completion and never double-billed. The cumulative testing guard reports **BND 0.0504210587** left of its 0.10 cap.
 
 ## Phase 1 gate status
 
@@ -427,13 +453,14 @@ Test ledgers total **BND 0.0477449765**; production ledger **BND 0.0007473851** 
 | 7. Structured agent messaging | ✅ | `app/messaging.py`; full envelope, hop/token/per-task caps, loop rejection, audit; tests |
 | 8. Atlas CEO workflow | ✅ | `app/agents/planner.py`, `app/orchestrator/objectives.py`; validated plan → tasks → drains → review → repair → deliverables → report; live run executed |
 | 9. Two stub agents | ✅ | `backend/tests/fixtures/agents/stub_a|stub_b` (test-only); dependency order, two-agent execution, concurrency tested |
-| 10. HTTP surface | ✅ | tasks, projects, memory, messages, objectives, reviewer, orchestrator/status; 181 tests |
+| 10. HTTP surface | ✅ | tasks, projects, memory, messages, objectives, reviewer, orchestrator/status; 186 tests |
 | 11. Live paid orchestration | ❌ content not passed | Steps 9–14; Step 14 stopped by local validation (TC-17 prose-only), BND 0.0030793739. No retry |
 | 12. Evidence-based file reviewer | ✅ | `app/deliverables.py`, `app/orchestrator/reviewer.py`; real files, raw-byte hashes, block coverage, incomplete evidence never passes |
 | 13. Live review of real files | ✅ verdict produced | Step 13: 1/1 blocks, 18 876 chars, thinking off, structured `fail` in 8.72 s, BND 0.0023380958 |
-| 14. Canonical artifacts + deterministic consistency | ✅ | migration 007 `artifact`; `app/consistency.py`; plan validation; auto DAG; canonical IDs; validation before paid review; Step 14 detected one real inconsistency |
-| 15. Task board UI | ⏳ | endpoints exist; no screen yet |
-| 16. Jailed subprocess sandbox | ⏳ | not built (no Docker on this machine) |
+| 14. Canonical artifacts + deterministic consistency | ✅ | migration 007 `artifact`; `app/consistency.py`; plan validation; auto DAG; canonical IDs; validation before paid review |
+| 15. Structured JSON + deterministic rendering/repair | ✅ | `app/structured.py` schemas/renderers; matrix generated from delivered IDs; TC-17 recovered; 186 tests; files locally valid |
+| 16. Task board UI | ⏳ | endpoints exist; no screen yet |
+| 17. Jailed subprocess sandbox | ⏳ | not built (no Docker on this machine) |
 
 ## Phase 2 acceptance gate
 
@@ -446,24 +473,25 @@ Test ledgers total **BND 0.0477449765**; production ledger **BND 0.0007473851** 
 | Shared project memory works | ✅ | project-scoped, ranked, bounded; injected into prompts; tested |
 | Structured agent messaging works | ✅ | envelope, hop/token budgets, loops refused, audited |
 | Atlas planning and delegation work | ✅ | live: 3 artifact tasks, canonical requirements → checklist → matrix |
-| All automated tests pass | ✅ | **181 passed**, `pytest backend`, mocked HTTP, BND 0.00 |
-| Budget restrictions are enforced | ✅ | per-run cap + cumulative testing guard (0.10); Step 14 spent 0.0030793739; 0 open reservations |
+| All automated tests pass | ✅ | **186 passed**, `pytest backend`, mocked HTTP, BND 0.00 |
+| Budget restrictions are enforced | ✅ | per-run cap + cumulative testing guard (0.10); Step 15 spent 0.0010865797; 0 open reservations |
 | Single-process restriction enforced | ✅ | `runtime_lock.py` OS lock; second server refused (tested) |
-| Deliverable consistency validation | ✅ | deterministic validator; Step 14 caught a matrix citing TC-17, which the checklist defined only in prose; review skipped before spend |
-| Complete and consistent deliverables | ❌ | Step 14: 16/16 requirement coverage and all IDs consistent except one test case not defined as a table row; Atlas has not reviewed a fully consistent set |
-| Reliable reviewer verdict | ✅ | Step 13: full coverage, valid structured `fail` in 8.72 s |
-| One live orchestration test succeeds | ❌ | the workflow runs end-to-end, but no live set has passed local validation and Atlas review |
-| Actual token usage and cost are recorded | ✅ | ledgers for Steps 9–14; repair-aware and failed-call accounting tested |
+| Deliverable consistency validation | ✅ | deterministic validator; repaired files pass 16/16 with 17 test cases |
+| Structured generation and formatting | ✅ | JSON schemas + Python renderers; matrix generated from delivered IDs; tests cover duplicates, refs, rows, escaping |
+| Complete and consistent deliverables | ⚠️ | repaired files are locally valid; Atlas reviewed the **pre-upgrade** formatting and returned `fail`; the upgraded files have not been re-reviewed |
+| Reliable reviewer verdict | ✅ | Step 15: complete coverage 6 824/6 824 chars, valid structured `fail`, 4.33 s |
+| One live orchestration test succeeds | ❌ | no live deliverable set has yet received an Atlas `pass` |
+| Actual token usage and cost are recorded | ✅ | ledgers for Steps 9–15; repair-aware and failed-call accounting tested |
 | Security limitations are disclosed | ✅ | Known issues / risks |
 | `workspace-write` sandbox verification | ⚠️ not run | session policy was `danger-full-access`; exact steps documented for the Founder |
 
-**Phase 2 acceptance status: INCOMPLETE — not approved.** Every engineering gate passes, including canonical artifacts, a deterministic consistency gate before paid review, and a reliable evidence-based reviewer. The gate fails on content by a single defect: Step 14's matrix cites **TC-17**, which the checklist mentions only in prose and does not define as a table row; local validation rejected the set and Atlas review was correctly skipped. The prompt now requires one table row per test case (mock-tested only). `workspace-write` remains unverified. No retry was made.
+**Phase 2 acceptance status: INCOMPLETE — not approved.** Engineering gates pass: canonical artifacts, structured JSON with deterministic Markdown/matrix generation, a consistency gate before paid review, and a reliable evidence-based reviewer. The gate fails on two items: (1) Atlas's last live verdict is `fail`, based on formatting that has since been fixed deterministically but not re-reviewed; (2) `workspace-write` remains unverified. No automatic paid retry was made.
 
 ### Limitations before vs. after Phase 2 approval
 
 **Must be resolved before approval**
 
-1. **Content:** one final clean objective run after the “one table row per test case” prompt rule, with local validation passing and Atlas reviewing every block (no forced pass).
+1. **Content:** one approved live review of the upgraded repaired files, with Atlas reviewing every block and returning `pass` (no forced verdict).
 2. **`workspace-write` verification:** run `pytest backend` in a workspace-write session and send back any denied path.
 
 **Safe to defer with documented restrictions**
