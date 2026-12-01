@@ -42,3 +42,24 @@ export interface StreamEvent {
   error?: string;
   detail?: string;
 }
+
+export interface AgentState {
+  name: string;
+  paused: boolean;
+  reason: string | null;
+  changed_by: string | null;
+  changed_at: string | null;
+}
+
+export interface SystemStatus {
+  emergency_stop: {
+    active: boolean;
+    reason: string | null;
+    changed_by: string | null;
+    changed_at: string | null;
+  };
+  agents: AgentState[];
+  audit_rows: number;
+  paid_calls_allowed: boolean;
+  key_present: boolean;
+}

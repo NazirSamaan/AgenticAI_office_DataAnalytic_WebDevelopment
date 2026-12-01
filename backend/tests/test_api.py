@@ -51,11 +51,17 @@ def handler(request: httpx.Request) -> httpx.Response:
     return httpx.Response(200, json=completion())
 
 
-def make_client(tmp_path, *, api_key: str | None = FAKE_KEY) -> TestClient:
+def make_client(
+    tmp_path,
+    *,
+    api_key: str | None = FAKE_KEY,
+    disable_paid_calls: bool = False,
+) -> TestClient:
     settings = Settings(
         deepseek_api_key=api_key if api_key is not None else "",
         nexus_data_dir=tmp_path,
         nexus_allow_no_key=True,
+        nexus_disable_paid_calls=disable_paid_calls,
     )
     app = create_app(settings, transport=httpx.MockTransport(handler))
     return TestClient(app)
@@ -223,3 +229,178 @@ def test_routine_chat_never_sends_reasoning_effort_even_if_marked_critical(tmp_p
     assert data["routing"]["reasoning_effort"] is None
     assert payloads[0]["thinking"] == {"type": "disabled"}
     assert "reasoning_effort" not in payloads[0]
+
+# --------------------------------------------------------------------------- #
+# control plane: emergency stop, agent pause, audit trail
+# --------------------------------------------------------------------------- #
+def test_system_status_starts_clear(tmp_path) -> None:
+    with make_client(tmp_path) as client:
+        data = client.get("/api/system/status").json()
+
+    assert data["emergency_stop"]["active"] is False
+    assert data["paid_calls_allowed"] is True
+    assert data["key_present"] is True
+    names = [agent["name"] for agent in data["agents"]]
+    assert "atlas" in names
+    assert all(agent["paused"] is False for agent in data["agents"])
+
+
+def test_emergency_stop_blocks_chat_and_is_audited(tmp_path) -> None:
+    with make_client(tmp_path) as client:
+        engaged = client.post(
+            "/api/system/emergency-stop",
+            json={"reason": "runaway spending in a loop"},
+        )
+        assert engaged.status_code == 200
+        assert engaged.json()["controls"]["enabled"] is True
+
+        refused = client.post("/api/atlas/chat", json={"message": "still there?"})
+        assert refused.status_code == 400
+        assert refused.json()["error"] == "EmergencyStopActive"
+        assert "runaway spending" in refused.json()["detail"]
+
+        # Nothing was charged while the stop was engaged.
+        assert client.get("/api/budget/requests").json()["requests"] == []
+        assert client.get("/api/budget/status").json()["month_spend_bnd"] == 0
+
+        released = client.post(
+            "/api/system/resume", json={"reason": "loop fixed and reviewed"}
+        )
+        assert released.json()["controls"]["enabled"] is False
+
+        allowed = client.post("/api/atlas/chat", json={"message": "back?"})
+        assert allowed.status_code == 200
+        assert allowed.json()["reply"] == "Atlas reporting."
+
+        audit = client.get("/api/audit").json()
+        actions = [entry["action"] for entry in reversed(audit["entries"])]
+
+    assert actions == [
+        "emergency_stop.engage",
+        "atlas.chat",   # refused while stopped
+        "emergency_stop.release",
+        "atlas.chat",   # allowed after release
+    ]
+    assert audit["chain"]["valid"] is True
+
+
+def test_pause_and_resume_a_single_agent(tmp_path) -> None:
+    with make_client(tmp_path) as client:
+        paused = client.post(
+            "/api/agents/atlas/pause", json={"reason": "reviewing output quality"}
+        )
+        assert paused.status_code == 200
+
+        refused = client.post("/api/atlas/chat", json={"message": "hello"})
+        assert refused.status_code == 400
+        assert refused.json()["error"] == "AgentPaused"
+
+        status = client.get("/api/system/status").json()
+        atlas = next(a for a in status["agents"] if a["name"] == "atlas")
+        assert atlas["paused"] is True
+        assert atlas["reason"] == "reviewing output quality"
+
+        resumed = client.post(
+            "/api/agents/atlas/resume", json={"reason": "review complete"}
+        )
+        assert resumed.json()["controls"]["enabled"] is False
+
+        ok = client.post("/api/atlas/chat", json={"message": "hello again"})
+        assert ok.status_code == 200
+
+
+def test_unknown_agent_pause_is_404(tmp_path) -> None:
+    with make_client(tmp_path) as client:
+        response = client.post(
+            "/api/agents/nobody/pause", json={"reason": "does not exist"}
+        )
+    assert response.status_code == 404
+
+
+def test_a_control_change_needs_a_real_reason(tmp_path) -> None:
+    with make_client(tmp_path) as client:
+        short = client.post("/api/system/emergency-stop", json={"reason": "x"})
+        empty = client.post("/api/system/emergency-stop", json={})
+    assert short.status_code == 422
+    assert empty.status_code == 422
+
+
+def test_successful_chat_turn_is_audited_with_cost_metadata(tmp_path) -> None:
+    with make_client(tmp_path) as client:
+        client.post("/api/atlas/chat", json={"message": "status please"})
+        audit = client.get("/api/audit").json()
+
+    entry = audit["entries"][0]
+    assert entry["action"] == "atlas.chat"
+    assert entry["outcome"] == "ok"
+    assert entry["actor"] == "founder"
+    assert entry["metadata"]["model"] == "deepseek-flash"
+    assert entry["metadata"]["reasoning_tokens"] == 15
+    assert entry["metadata"]["cost_bnd"] > 0
+    assert entry["metadata"]["prompt_tokens"] == 300
+    assert audit["chain"]["valid"] is True
+
+
+def test_audit_verify_endpoint_reports_the_chain_head(tmp_path) -> None:
+    with make_client(tmp_path) as client:
+        client.post("/api/atlas/chat", json={"message": "one"})
+        verify = client.get("/api/audit/verify").json()
+
+    assert verify["valid"] is True
+    assert verify["checked"] == 1
+    assert len(verify["head"]) == 64
+
+
+def test_stream_refusal_is_reported_as_an_sse_error(tmp_path) -> None:
+    with make_client(tmp_path) as client:
+        client.post("/api/system/emergency-stop", json={"reason": "stop for test"})
+        with client.stream("POST", "/api/atlas/stream", json={"message": "hi"}) as response:
+            raw = "".join(response.iter_text())
+
+    events = [
+        json.loads(line[len("data: ") :])
+        for line in raw.splitlines()
+        if line.startswith("data: ")
+    ]
+    assert events[0]["type"] == "error"
+    assert events[0]["error"] == "EmergencyStopActive"
+    assert "nothing was charged" in events[0]["detail"]
+
+# --------------------------------------------------------------------------- #
+# a refused turn must leave nothing behind
+# --------------------------------------------------------------------------- #
+def test_paused_agent_leaves_no_half_persisted_turn(tmp_path) -> None:
+    with make_client(tmp_path) as client:
+        client.post("/api/agents/atlas/pause", json={"reason": "no work while paused"})
+        refused = client.post("/api/atlas/chat", json={"message": "answer me anyway"})
+        assert refused.status_code == 400
+
+        conversations = client.get("/api/atlas/conversations").json()["conversations"]
+
+    assert conversations == [], "a refused turn must not create a conversation"
+
+    import sqlite3
+
+    with sqlite3.connect(tmp_path / "nexus.db") as conn:
+        messages = conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
+        ledger = conn.execute("SELECT COUNT(*) FROM cost_ledger").fetchone()[0]
+    assert messages == 0
+    assert ledger == 0
+
+
+def test_kill_switch_refusal_is_audited_and_persists_nothing(tmp_path) -> None:
+    with make_client(tmp_path, disable_paid_calls=True) as client:
+        refused = client.post("/api/atlas/chat", json={"message": "spend nothing"})
+        assert refused.status_code == 400
+        assert refused.json()["error"] == "PaidCallsDisabled"
+
+        audit = client.get("/api/audit").json()
+        conversations = client.get("/api/atlas/conversations").json()["conversations"]
+
+    assert conversations == []
+    entry = audit["entries"][0]
+    assert entry["action"] == "atlas.chat"
+    assert entry["outcome"] == "refused"
+    assert "PaidCallsDisabled" not in entry["detail"]  # the message, not the class name
+    assert "disabled" in entry["detail"]
+    assert audit["chain"]["valid"] is True

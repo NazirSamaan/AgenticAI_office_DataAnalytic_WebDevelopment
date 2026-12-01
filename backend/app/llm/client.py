@@ -21,7 +21,7 @@ import logging
 import random
 import time
 from datetime import datetime, timezone
-from typing import Any, AsyncIterator, Awaitable, Callable
+from typing import TYPE_CHECKING, Any, AsyncIterator, Awaitable, Callable
 
 import httpx
 from jsonschema import ValidationError as JsonSchemaValidationError
@@ -45,6 +45,9 @@ from app.errors import (
 from app.llm.pricing import compute_cost_usd, is_peak, worst_case_cost_usd
 from app.llm.tokens import estimate_messages, estimate_tokens, estimate_tools
 from app.llm.types import LLMResponse, StreamEvent, Usage
+
+if TYPE_CHECKING:  # avoids an import cycle: control imports errors, not the client
+    from app.control import ControlPlane
 
 logger = logging.getLogger(__name__)
 
@@ -99,9 +102,11 @@ class LLMService:
         sleep: Callable[[float], Awaitable[None]] | None = None,
         rng: random.Random | None = None,
         allow_paid_calls: bool = True,
+        controls: "ControlPlane | None" = None,
     ) -> None:
         self._api_key = api_key
         self.allow_paid_calls = allow_paid_calls
+        self.controls = controls
         self.models = models_cfg
         self.budget_cfg = budget_cfg
         self.budget = budget
@@ -117,6 +122,23 @@ class LLMService:
         self._sem = asyncio.Semaphore(budget_cfg.limits.max_concurrent_paid_requests)
         breaker = models_cfg.defaults.circuit_breaker
         self._breaker = CircuitBreaker(breaker.failure_threshold, breaker.cooldown_seconds)
+
+    # ------------------------------------------------------------------ #
+    # pre-flight
+    # ------------------------------------------------------------------ #
+    def check_can_pay(self, agent: str) -> None:
+        """Raise the same refusal `_reserve` would, without reserving budget.
+
+        Lets a caller fail before it persists a turn that can never be
+        answered, while `_reserve` keeps the check as defence in depth.
+        """
+        if not self.allow_paid_calls:
+            raise PaidCallsDisabled(
+                "Paid DeepSeek calls are disabled (NEXUS_DISABLE_PAID_CALLS=1). "
+                "No request was sent and nothing was charged."
+            )
+        if self.controls is not None:
+            self.controls.guard(agent)
 
     # ------------------------------------------------------------------ #
     # public API
@@ -490,11 +512,7 @@ class LLMService:
         priority: str,
         critical: bool,
     ):
-        if not self.allow_paid_calls:
-            raise PaidCallsDisabled(
-                "Paid DeepSeek calls are disabled (NEXUS_DISABLE_PAID_CALLS=1). "
-                "No request was sent and nothing was charged."
-            )
+        self.check_can_pay(agent)
 
         now = self._clock()
         peak = is_peak(now, self.schedule)

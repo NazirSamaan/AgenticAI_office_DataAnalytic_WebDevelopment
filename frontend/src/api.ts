@@ -1,10 +1,41 @@
-import type { BudgetStatus, Complexity, StreamEvent } from "./types";
+import type { BudgetStatus, Complexity, StreamEvent, SystemStatus } from "./types";
 
 export async function fetchBudget(): Promise<BudgetStatus> {
   const response = await fetch("/api/budget/status");
   if (!response.ok) throw new Error(`budget status failed: ${response.status}`);
   return response.json();
 }
+
+export async function fetchSystem(): Promise<SystemStatus> {
+  const response = await fetch("/api/system/status");
+  if (!response.ok) throw new Error(`system status failed: ${response.status}`);
+  return response.json();
+}
+
+async function control(path: string, reason: string): Promise<SystemStatus> {
+  const response = await fetch(path, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ reason, actor: "founder" }),
+  });
+  const data = await response.json().catch(() => null);
+  if (!response.ok) {
+    throw new Error(data?.detail ?? `control failed: ${response.status}`);
+  }
+  return { ...(await fetchSystem()) };
+}
+
+export const engageEmergencyStop = (reason: string) =>
+  control("/api/system/emergency-stop", reason);
+
+export const releaseEmergencyStop = (reason: string) =>
+  control("/api/system/resume", reason);
+
+export const pauseAgent = (agent: string, reason: string) =>
+  control(`/api/agents/${encodeURIComponent(agent)}/pause`, reason);
+
+export const resumeAgent = (agent: string, reason: string) =>
+  control(`/api/agents/${encodeURIComponent(agent)}/resume`, reason);
 
 export interface ChatPayload {
   message: string;

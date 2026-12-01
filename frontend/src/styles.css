@@ -238,3 +238,84 @@ button.ghost {
   padding: 6px 12px;
   font-size: 12px;
 }
+
+button.danger {
+  background: var(--danger);
+  color: #2b0505;
+  padding: 6px 12px;
+  font-size: 12px;
+}
+
+.banner {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 9px 18px;
+  font-size: 13px;
+  border-bottom: 1px solid var(--border);
+}
+
+.banner.stop {
+  background: #3a1414;
+  color: #ffd9d9;
+  border-bottom-color: var(--danger);
+}
+
+.banner.pause {
+  background: #3a2f14;
+  color: #ffe9b8;
+  border-bottom-color: #b8912f;
+}
+
+.banner strong {
+  letter-spacing: 0.06em;
+  font-size: 11px;
+}
+
+.banner span:last-child {
+  margin-left: auto;
+}
+
+.control-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  padding: 12px 18px;
+  background: var(--panel-2);
+  border-bottom: 1px solid var(--border);
+}
+
+.control-title {
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.control-panel input {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  color: var(--text);
+  padding: 8px 10px;
+  font: inherit;
+  font-size: 13px;
+}
+
+.control-panel input:focus {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.control-actions {
+  display: flex;
+  gap: 8px;
+  justify-content: flex-end;
+}
+
+.control-actions button {
+  padding: 6px 12px;
+  font-size: 12px;
+}
+
+textarea:disabled {
+  opacity: 0.55;
+}

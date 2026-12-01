@@ -26,6 +26,8 @@ from app.agents.atlas import AtlasService
 from app.agents.profile import AgentProfile
 from app.budget.ledger import BudgetEngine
 from app.config import REPO_ROOT, load_budget, load_models, load_schedule
+from app.control import ControlPlane
+from app.db.audit import AuditLog
 from app.db.conversations import ConversationStore
 from app.db.migrate import apply_migrations
 from app.errors import ConversationNotFound, NexusError
@@ -52,6 +54,13 @@ class ChatRequest(BaseModel):
     complexity: Literal["routine", "standard", "hard"] = "routine"
     task_kind: str = Field(default="chat", max_length=64)
     critical: bool = False
+
+
+class ControlRequest(BaseModel):
+    """A control change always needs a stated reason and an actor."""
+
+    reason: str = Field(min_length=3, max_length=500)
+    actor: str = Field(default="founder", min_length=1, max_length=64)
 
 
 def configure_logging(level: str) -> None:
@@ -84,6 +93,8 @@ def create_app(
         profile = AgentProfile.load("atlas")
         store = ConversationStore(settings.db_path)
         router = ModelRouter(models_cfg, budget_cfg, budget)
+        audit = AuditLog(settings.db_path)
+        controls = ControlPlane(settings.db_path, audit)
 
         llm = (
             LLMService(
@@ -94,12 +105,19 @@ def create_app(
                 schedule_cfg=schedule_cfg,
                 transport=transport,
                 allow_paid_calls=not settings.nexus_disable_paid_calls,
+                controls=controls,
             )
             if api_key
             else None
         )
         atlas = (
-            AtlasService(llm=llm, profile=profile, store=store, router=router)
+            AtlasService(
+                llm=llm,
+                profile=profile,
+                store=store,
+                router=router,
+                audit=audit,
+            )
             if llm is not None
             else None
         )
@@ -116,6 +134,8 @@ def create_app(
         app.state.router = router
         app.state.profile = profile
         app.state.store = store
+        app.state.audit = audit
+        app.state.controls = controls
         app.state.llm = llm
         app.state.atlas = atlas
 
@@ -185,6 +205,72 @@ def create_app(
     @app.get("/api/budget/requests")
     async def budget_requests(request: Request, limit: int = 25) -> dict:
         return {"requests": request.app.state.budget.recent_requests(limit=min(limit, 200))}
+
+    # ------------------------------------------------------------------ #
+    # control plane: emergency stop, agent pause, audit
+    # ------------------------------------------------------------------ #
+    def known_agents(request: Request) -> list[str]:
+        names = [request.app.state.profile.name]
+        registry = REPO_ROOT / "agents"
+        if registry.is_dir():
+            for entry in sorted(registry.iterdir()):
+                if entry.is_dir() and entry.name not in names:
+                    names.append(entry.name)
+        return names
+
+    @app.get("/api/system/status")
+    async def system_status(request: Request) -> dict:
+        controls: ControlPlane = request.app.state.controls
+        status = controls.status(known_agents(request))
+        status["paid_calls_allowed"] = (
+            request.app.state.settings.nexus_disable_paid_calls is False
+        )
+        status["key_present"] = request.app.state.llm is not None
+        return status
+
+    @app.post("/api/system/emergency-stop")
+    async def engage_stop(request: Request, body: ControlRequest) -> dict:
+        controls: ControlPlane = request.app.state.controls
+        result = controls.engage_emergency_stop(actor=body.actor, reason=body.reason)
+        logger.warning("EMERGENCY STOP engaged by %s: %s", body.actor, body.reason)
+        return {"controls": result, "status": controls.status(known_agents(request))}
+
+    @app.post("/api/system/resume")
+    async def release_stop(request: Request, body: ControlRequest) -> dict:
+        controls: ControlPlane = request.app.state.controls
+        result = controls.release_emergency_stop(actor=body.actor, reason=body.reason)
+        logger.warning("EMERGENCY STOP released by %s: %s", body.actor, body.reason)
+        return {"controls": result, "status": controls.status(known_agents(request))}
+
+    @app.post("/api/agents/{agent}/pause")
+    async def pause_agent(request: Request, agent: str, body: ControlRequest) -> dict:
+        controls: ControlPlane = request.app.state.controls
+        if agent not in known_agents(request):
+            raise HTTPException(status_code=404, detail=f"Unknown agent: {agent}")
+        result = controls.pause_agent(agent=agent, actor=body.actor, reason=body.reason)
+        return {"controls": result, "status": controls.status(known_agents(request))}
+
+    @app.post("/api/agents/{agent}/resume")
+    async def resume_agent(request: Request, agent: str, body: ControlRequest) -> dict:
+        controls: ControlPlane = request.app.state.controls
+        if agent not in known_agents(request):
+            raise HTTPException(status_code=404, detail=f"Unknown agent: {agent}")
+        result = controls.resume_agent(agent=agent, actor=body.actor, reason=body.reason)
+        return {"controls": result, "status": controls.status(known_agents(request))}
+
+    @app.get("/api/audit")
+    async def audit_entries(request: Request, limit: int = 50) -> dict:
+        log: AuditLog = request.app.state.audit
+        return {
+            "entries": log.recent(limit=min(limit, 500)),
+            "count": log.count(),
+            "chain": log.verify(),
+        }
+
+    @app.get("/api/audit/verify")
+    async def audit_verify(request: Request) -> dict:
+        log: AuditLog = request.app.state.audit
+        return log.verify()
 
     # ------------------------------------------------------------------ #
     # Atlas

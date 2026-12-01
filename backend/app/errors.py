@@ -35,6 +35,31 @@ class PaidCallsDisabled(NexusError):
     """
 
 
+class EmergencyStopActive(NexusError):
+    """The global emergency stop is engaged; every paid call is refused."""
+
+    def __init__(self, reason: str | None = None) -> None:
+        detail = f" Reason on record: {reason}" if reason else ""
+        super().__init__(
+            "The global emergency stop is engaged; no paid request was sent "
+            f"and nothing was charged.{detail}"
+        )
+        self.reason = reason
+
+
+class AgentPaused(NexusError):
+    """A single agent is paused by the operator."""
+
+    def __init__(self, agent: str, reason: str | None = None) -> None:
+        detail = f" Reason on record: {reason}" if reason else ""
+        super().__init__(
+            f"Agent '{agent}' is paused; no paid request was sent and nothing "
+            f"was charged.{detail}"
+        )
+        self.agent = agent
+        self.reason = reason
+
+
 # --------------------------------------------------------------------------- #
 # LLM transport
 # --------------------------------------------------------------------------- #

@@ -1,7 +1,7 @@
 # PROJECT_STATE — Nexus AI Office
 
 **Owner:** Founder & Chairman (human). **CEO agent:** Atlas.
-**Last updated:** 2026-12-01 (Phase 1, after Step 4)
+**Last updated:** 2026-12-01 (Phase 1, after Step 5)
 **DeepSeek docs read:** 2026-12-01 — <https://api-docs.deepseek.com>
 Pages: Models & Pricing · Rate Limit & Isolation · Token & Token Usage · JSON Output · Tool Calls · Thinking Mode · Context Caching.
 
@@ -46,17 +46,25 @@ Pages: Models & Pricing · Rate Limit & Isolation · Token & Token Usage · JSON
   - `NEXUS_DISABLE_PAID_CALLS=1`: **paid-call kill switch**. Refuses before reserving budget or touching the network; surfaced in `/health` as `paid_calls_allowed`.
 - **Verification:** `57 passed` (`pytest backend -q`, exit 0). `npm run build` → 32 modules, no TS errors. Live smoke test on :8014–:8020 with the kill switch on: `/health` reports `paid_calls_allowed: false`, chat returns `PaidCallsDisabled` 400, ledger rows unchanged. Browser check: UI renders, no console errors, bundle served as `text/javascript` (Windows' registry wants `text/plain`, which silently blanks the page — pinned in `main.py` and guarded by `test_static_ui.py`).
 - **First live DeepSeek call (Flash):** one real routine conversation, thinking off, peak pricing, `status=ok`. 446 prompt + 92 completion tokens, 0 reasoning tokens, **BND 0.0003152837**. Atlas replied correctly and stayed inside its charter (declined to act, stated the Phase-1 gate). Recorded in `cost_ledger` and `messages`.
+- **Step 5 — audit log and control plane:**
+  - `003_audit_controls.sql`: `audit_log` (append-only) and `controls` (emergency stop + per-agent pause). Upgrading a *populated* database was tested on a copy of the live file: existing ledger/message rows preserved, new tables and triggers created.
+  - `app/db/audit.py`: `AuditLog` with a SHA-256 hash chain (`prev_hash`, `row_hash`). SQLite triggers abort every `UPDATE` and `DELETE` on `audit_log`; `verify()` recomputes the chain and reports the first break.
+  - `app/control.py`: `ControlPlane` — `engage/release_emergency_stop`, `pause/resume_agent`, `guard(agent)`, `status()`. State lives in the database so a stop survives a restart. Every change requires an actor **and** a reason, and writes an audit row.
+  - Enforcement in `LLMService._reserve` and `check_can_pay`, i.e. *before* budget is reserved and before any HTTP request. Order: operator kill switch → emergency stop → agent pause → budget rules.
+  - A refused turn now persists nothing: the pre-flight check runs before the conversation is created, and the refusal itself is audited (`outcome='refused'`).
+  - API: `GET /api/system/status`, `POST /api/system/emergency-stop`, `POST /api/system/resume`, `POST /api/agents/{agent}/pause`, `POST /api/agents/{agent}/resume`, `GET /api/audit`, `GET /api/audit/verify`. The audit surface is **read-only** — the OpenAPI schema exposes only `GET` for both audit paths.
+  - UI: red **Emergency stop** button, stop banner with the recorded reason, amber pause banner with a resume action, inline reason form (min 3 characters, required), composer disabled while stopped or paused.
+- **Verification:** `86 passed` (`pytest backend -q`, exit 0). Browser run against a throwaway database at :8021 with paid calls disabled: stop engaged → banner + composer disabled; released → restored; Atlas paused → refusal; refused chat audited; chain valid at every step; zero console errors.
 
 ## In progress
 
-- Nothing mid-change. Step 4 is complete. Atlas chat, routing and the UI are built and tested.
+- Nothing mid-change. Step 5 is complete.
 
-## Next (Step 5)
+## Next (Step 6–7)
 
-1. Append-only audit log (`audit_log` table + writer, no UPDATE/DELETE path).
-2. Global emergency stop and per-agent pause, enforced inside the paid-call path.
-3. Step 6: full test run, then one live conversation driven from the browser UI.
-4. Step 7: update this file and report to the Founder.
+1. Full test run, then one live conversation driven from the browser UI (needs an explicit go-ahead; each turn costs money).
+2. Step 7: update this file, confirm the Phase-1 gate, report to the Founder.
+3. Phase 2 candidates: specialist agents (behind the same control plane), task queue, jailed subprocess sandbox for code execution.
 
 ## Known issues / risks
 
@@ -64,8 +72,11 @@ Pages: Models & Pricing · Rate Limit & Isolation · Token & Token Usage · JSON
 - **Docker absent** → code execution (Phase 2+) must use a jailed subprocess with CPU/memory/time limits and no network. Stated plainly, not simulated.
 - `config/schedule.yaml → cn_public_holidays` is empty: Chinese holidays for 2026 are not verified yet. Empty list only makes cost estimates slightly pessimistic (safe direction).
 - Streaming: if the API returns no usage block, the ledger records `status='estimated_usage'` using the local estimator. That is marked, never presented as exact.
-- Repo is **public**. Phase 1 Steps 2–4 are committed locally and pushed to `main`. `backend/.env` and the SQLite database are gitignored; no secrets are tracked.
+- Repo is **public**. Phase 1 Steps 2–5 are committed and pushed to `main`. `backend/.env` and the SQLite database are gitignored; no secrets are tracked.
 - One live paid request has been made (see "First live DeepSeek call"). No other paid traffic exists.
+- **Audit chain limit, stated plainly:** `verify()` catches deletions and naive edits. Someone who drops the triggers *and* recomputes every hash leaves a self-consistent chain, and Phase 1 has no external anchor to catch that. A published head hash or an off-box copy would close it.
+- **Pre-existing rows in the live database:** four user messages were persisted before the pre-flight fix, from turns that were then refused. They are left in place deliberately — the audit rule is that history is not rewritten.
+- **Emergency stop is fail-safe but not fail-open-proof:** it is stored in the database, so it survives restarts. Clearing it requires a stated reason from an operator, which is audited.
 
 ## Exact run commands
 
@@ -87,12 +98,22 @@ cd backend
 
 # safe mode: start with spending disabled (UI / demos / smoke tests)
 $env:NEXUS_DISABLE_PAID_CALLS="1"
+
+# emergency stop (durable across restarts; needs a reason)
+Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8000/api/system/emergency-stop `
+  -ContentType application/json -Body '{"reason":"runaway spending"}'
+Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8000/api/system/resume `
+  -ContentType application/json -Body '{"reason":"fixed and reviewed"}'
+
+# audit trail
+Invoke-RestMethod http://127.0.0.1:8000/api/audit?limit=20
+Invoke-RestMethod http://127.0.0.1:8000/api/audit/verify
 ```
 
 ## Cost spent so far
 
 **BND 0.0003152837** — one paid DeepSeek Flash request (446 in / 92 out, thinking off, peak rate).
-Every other test mocks the HTTP layer; documentation pages were fetched free.
+Every other test mocks the HTTP layer; documentation pages were fetched free. Step 5 added **BND 0.0000**.
 
 ## Phase 1 gate status
 
@@ -102,4 +123,4 @@ Every other test mocks the HTTP layer; documentation pages were fetched free.
 | Costs recorded correctly | ✅ reasoning tokens counted, not double-billed; ledger row verified |
 | Budget engine tests pass | ✅ |
 | Other agents enabled | ⛔ correctly none |
-| Audit log + emergency stop | ⏳ Step 5 (paid-call kill switch already exists) |
+| Audit log + emergency stop | ✅ append-only with hash chain; global stop and per-agent pause enforced pre-spend |
