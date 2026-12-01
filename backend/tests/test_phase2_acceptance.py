@@ -270,6 +270,7 @@ def build_stack(
         budget=budget,
         router=router,
         max_tasks=cfg.max_plan_tasks,
+        max_output_tokens=2600,
     )
     objectives = ObjectiveService(
         planner=planner,
@@ -1546,3 +1547,90 @@ async def test_review_cost_cap_stops_further_blocks(
     assert result["evidence"]["complete"] is False
     assert any("cost cap" in item for item in result["evidence"]["limitations"])
     assert len(scripted.calls) == 1
+
+
+async def test_reviewer_request_is_thinking_off_and_contains_every_file(
+    tmp_path: Path, db_path: Path
+) -> None:
+    scripted = ScriptedLLM()
+    stack = build_stack(db_path, handler=scripted.handler)
+    project = stack.projects.create(objective="payload check")
+    add_completed_deliverable(
+        stack, tmp_path, project["id"], "Doc A", "A" * 2000, filename="a.md"
+    )
+    add_completed_deliverable(
+        stack, tmp_path, project["id"], "Doc B", "B" * 2000, filename="b.md"
+    )
+    reviewer = make_reviewer(stack, tmp_path)
+
+    result = await reviewer.review_project(project["id"])
+    await stack.aclose()
+
+    payload = scripted.calls[-1]
+    user = "\n".join(
+        str(message.get("content") or "")
+        for message in payload["messages"]
+        if message.get("role") == "user"
+    )
+    assert payload["model"] == "deepseek-flash"
+    assert payload["thinking"] == {"type": "disabled"}
+    assert payload["max_tokens"] == 2600
+    assert payload.get("response_format") == {"type": "json_object"}
+    assert "a.md" in user and "b.md" in user
+    assert user.count("--- BEGIN EVIDENCE ---") == 1
+    assert result["evidence"]["complete"] is True
+    assert result["verdict"] == "pass"
+
+
+async def test_zero_reviewed_blocks_can_never_produce_an_accepted_result(
+    tmp_path: Path, db_path: Path
+) -> None:
+    class FailingPlanner:
+        def __init__(self, budget):  # type: ignore[no-untyped-def]
+            self.budget = budget
+
+        async def review_evidence(self, *args, **kwargs):  # type: ignore[no-untyped-def]
+            raise SchemaValidationError("truncated review json")
+
+    stack = build_stack(db_path, handler=ScriptedLLM().handler)
+    project = stack.projects.create(objective="zero blocks")
+    add_completed_deliverable(
+        stack, tmp_path, project["id"], "Doc", "C" * 2000, filename="doc.md"
+    )
+    reviewer = DeliverableReviewer(
+        planner=FailingPlanner(stack.budget),  # type: ignore[arg-type]
+        projects=stack.projects,
+        tasks=stack.tasks,
+        deliveries_dir=tmp_path / "deliverables",
+        audit=None,
+    )
+
+    result = await reviewer.review_project(project["id"])
+    await stack.aclose()
+
+    assert result["verdict"] == "needs_revision"
+    assert result["evidence"]["blocks_reviewed"] == 0
+    assert result["evidence"]["complete"] is False
+    assert result["summary"].startswith("Incomplete review")
+    assert result["findings"][0]["issue"].startswith("Review did not cover")
+
+
+async def test_reviewer_budget_reservation_blocks_over_cap(
+    tmp_path: Path, db_path: Path
+) -> None:
+    scripted = ScriptedLLM()
+    stack = build_stack(db_path, handler=scripted.handler)
+    project = stack.projects.create(objective="budget")
+    add_completed_deliverable(
+        stack, tmp_path, project["id"], "Doc A", "D" * 15000, filename="a.md"
+    )
+    add_completed_deliverable(
+        stack, tmp_path, project["id"], "Doc B", "E" * 15000, filename="b.md"
+    )
+    reviewer = make_reviewer(stack, tmp_path)
+
+    result = await reviewer.review_project(project["id"], max_cost_bnd=1e-12)
+    await stack.aclose()
+
+    assert result["verdict"] == "needs_revision"
+    assert result["evidence"]["complete"] is False
