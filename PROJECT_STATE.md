@@ -1,7 +1,7 @@
 # PROJECT_STATE — Nexus AI Office
 
 **Owner:** Founder & Chairman (human). **CEO agent:** Atlas.
-**Last updated:** 2026-12-01 (Phase 2 Step 1 — orchestration engine)
+**Last updated:** 2026-12-01 (Phase 2 Step 1 + pytest temp-dir sandbox fix)
 **DeepSeek docs read:** 2026-12-01 — <https://api-docs.deepseek.com>
 Pages: Models & Pricing · Rate Limit & Isolation · Token & Token Usage · JSON Output · Tool Calls · Thinking Mode · Context Caching.
 
@@ -85,7 +85,8 @@ Pages: Models & Pricing · Rate Limit & Isolation · Token & Token Usage · JSON
   - **`app/orchestrator/engine.py` — bounded drain.** Pre-flight refuses before claiming anything when paid calls are disabled, the emergency stop is engaged, or no executor exists. Then it runs at most `max_concurrent_tasks` tasks, refills a slot as soon as one settles, stops at `max_tasks_per_run`, and uses `asyncio.wait_for` per task. One drain at a time per process (`OrchestratorBusy`). A paused agent is skipped for that run, its attempt refunded, and the other agents keep working. Budget/control refusals requeue instead of failing, so pressing stop cannot burn retry budget.
   - **`app/orchestrator/runner.py` + `registry.py`:** `AgentTaskRunner` turns one task into one `LLMService.complete()` call through the existing router (so model choice, cost reservation, control-plane enforcement and the ledger are the same Phase-1 paths). `AgentRegistry` discovers `agents/*` and builds executors only for agents with `enabled: true`; adding a specialist later is a directory, not a code change.
   - **API:** `POST /api/tasks`, `GET /api/tasks`, `GET /api/tasks/{id}`, `POST /api/tasks/{id}/cancel` (reason required), `POST /api/orchestrator/run`, `GET /api/orchestrator/status`. Creation validates the assignee against enabled agents, caps `max_attempts`, and is audited (`task.create`). Every engine transition is audited: `task.completed`, `task.retried`, `task.failed`, `task.refused`, `task.cancelled`, `orchestrator.refused`, `orchestrator.run`.
-  - **Verification:** `120 passed` (`pytest backend`, exit 0) — 27 new tests covering dependency gating, priority order, bounded retries, cascade cancel, concurrency ceiling (peak exactly 2), timeouts, stop/pause/kill-switch refusals, budget requeue, missing executor, `OrchestratorBusy`, audit chain, and the HTTP surface. Smoke test on `:8031` with a throwaway database and `NEXUS_DISABLE_PAID_CALLS=1`: created a task and a dependent task (`ready=false` until the first completes), run refused without spending, chain valid, cancel cascaded. No live paid task was executed — see below.
+  - **Verification:** `122 passed` (`pytest backend`, exit 0) — 27 orchestration tests plus 2 test-environment guards; suite runs inside the file sandbox now, no elevated permissions. Smoke test on `:8031` with a throwaway database and `NEXUS_DISABLE_PAID_CALLS=1`: created a task and a dependent task (`ready=false` until the first completes), run refused without spending, chain valid, cancel cascaded. No live paid task was executed — see below.
+  - **pytest temp-dir fix:** pytest's `0o700` temp dirs were unreadable under the sandbox. `--basetemp=.pytest_tmp` (project-local, gitignored) plus a scoped `Path.mkdir` mode relaxation in `backend/tests/conftest.py`; details in Exact run commands.
 
 ## In progress
 
@@ -179,9 +180,21 @@ Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:8000/api/tasks/$($t.id)/ca
   "$env:LOCALAPPDATA\NexusAI\nexus.db" "$env:TEMP\nexus-upgrade-copy.db"
 ```
 
-> If `pytest` cannot create its temp directories (seen only under a restricted
-> Windows file sandbox, which denies `mkdir(mode=0o700)`), run the suite outside
-> that sandbox. The suite itself needs no special access.
+> **pytest temp directories work inside a restricted sandbox.** pytest creates
+> its basetemp and every per-test dir with `mode=0o700`; a Windows file sandbox
+> that emulates POSIX modes turns that into an ACL the creating process cannot
+> read, so collection failed before any test ran. Two small changes fix it
+> without extra permissions:
+>
+> 1. `backend/pyproject.toml` sets `--basetemp=.pytest_tmp`, keeping the temp
+>    tree next to the project instead of in the OS temp dir;
+> 2. `backend/tests/conftest.py` relaxes exactly that one mode (`0o700` →
+>    `0o755`) on `Path.mkdir` for the test run. App code never uses `0o700`,
+>    so application behaviour is unchanged.
+>
+> `.pytest_tmp/` is gitignored. `test_test_environment.py` guards both the
+> shim and the project-local basetemp. Verified with `122 passed`; run from the
+> project root as `<.venv>\Scripts\python.exe -m pytest backend`.
 
 ## Cost spent so far
 

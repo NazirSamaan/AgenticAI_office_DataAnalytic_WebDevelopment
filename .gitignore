@@ -20,6 +20,9 @@ dist/
 venv/
 env/
 .pytest_cache/
+# pytest temp tree: backend/pyproject.toml points --basetemp inside the project
+# instead of the OS temp dir, which a Windows file sandbox can lock down.
+.pytest_tmp/
 .mypy_cache/
 .ruff_cache/
 .coverage
