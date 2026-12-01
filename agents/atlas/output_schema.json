@@ -1,0 +1,83 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://nexus.local/schemas/atlas_plan.json",
+  "title": "AtlasPlan",
+  "description": "A plan Atlas can defend: every task has an owner, dependencies and acceptance criteria.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "objective",
+    "summary",
+    "tasks",
+    "confidence",
+    "assumptions",
+    "open_questions"
+  ],
+  "properties": {
+    "objective": {
+      "type": "string",
+      "description": "The Founder's objective, restated in one sentence."
+    },
+    "summary": {
+      "type": "string",
+      "description": "Two or three sentences on approach and expected outcome."
+    },
+    "tasks": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "title",
+          "owner",
+          "rationale",
+          "depends_on",
+          "acceptance_criteria",
+          "priority"
+        ],
+        "properties": {
+          "id": { "type": "string", "pattern": "^T[0-9]+$" },
+          "title": { "type": "string" },
+          "owner": {
+            "type": "string",
+            "description": "Registered agent name, or 'founder' when human input is required."
+          },
+          "rationale": {
+            "type": "string",
+            "description": "Why this specialist is actually needed."
+          },
+          "depends_on": {
+            "type": "array",
+            "items": { "type": "string", "pattern": "^T[0-9]+$" }
+          },
+          "acceptance_criteria": {
+            "type": "array",
+            "minItems": 1,
+            "items": { "type": "string" }
+          },
+          "priority": { "type": "string", "enum": ["low", "normal", "high", "critical"] }
+        }
+      }
+    },
+    "confidence": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 1,
+      "description": "How confident Atlas is that this plan meets the objective."
+    },
+    "assumptions": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "open_questions": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "estimated_cost_bnd": {
+      "type": "number",
+      "minimum": 0
+    }
+  }
+}

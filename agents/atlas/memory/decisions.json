@@ -1,0 +1,18 @@
+[
+  {
+    "at": "2026-12-01T00:00:00+08:00",
+    "text": "Stack: Python FastAPI + SQLite (stdlib, versioned SQL migrations); frontend React + Vite + TypeScript. OpenCode is only the dev environment."
+  },
+  {
+    "at": "2026-12-01T00:00:00+08:00",
+    "text": "Live SQLite database lives at %LOCALAPPDATA%\\NexusAI\\nexus.db, outside the OneDrive-synced project folder, to avoid sync corruption."
+  },
+  {
+    "at": "2026-12-01T00:00:00+08:00",
+    "text": "The GitHub repository stays public; secrets live only in backend/.env which is gitignored."
+  },
+  {
+    "at": "2026-12-01T00:00:00+08:00",
+    "text": "Phase gate: Atlas must work live, costs must be recorded, and budget tests must pass before any other agent is enabled."
+  }
+]

@@ -415,3 +415,44 @@ async def test_budget_refusal_never_calls_the_api(db_path, models_cfg, budget_cf
     assert exc.value.reason == "hard_cap"
     assert calls == []
     assert ledger_rows(db_path) == []
+
+
+# --------------------------------------------------------------------------- #
+# reasoning tokens
+# --------------------------------------------------------------------------- #
+async def test_reasoning_tokens_recorded_and_not_double_billed(
+    db_path, models_cfg, budget_cfg, schedule_cfg
+):
+    usage = {
+        "prompt_tokens": 200,
+        "completion_tokens": 120,
+        "prompt_cache_hit_tokens": 0,
+        "prompt_cache_miss_tokens": 200,
+        "completion_tokens_details": {"reasoning_tokens": 80},
+        "total_tokens": 320,
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=completion("done", usage=usage))
+
+    service = build(
+        handler,
+        db_path=db_path,
+        models_cfg=models_cfg,
+        budget_cfg=budget_cfg,
+        schedule_cfg=schedule_cfg,
+    )
+    response = await service.complete(
+        agent="atlas", messages=[{"role": "user", "content": "hard question"}], max_tokens=256
+    )
+    await service.aclose()
+
+    assert response.usage.reasoning_tokens == 80
+    row = ledger_rows(db_path)[0]
+    assert row["reasoning_tokens"] == 80
+    assert row["completion_tokens"] == 120  # reasoning is already inside completion
+
+    flash = models_cfg.spec("deepseek-flash")
+    prices = flash.pricing_per_1m_tokens_usd.off_peak
+    expected = (200 * prices.cache_miss + 120 * prices.output) / 1_000_000
+    assert response.cost_usd == pytest.approx(expected, rel=1e-9)

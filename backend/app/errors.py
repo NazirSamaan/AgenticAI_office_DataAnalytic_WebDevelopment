@@ -24,6 +24,17 @@ class MissingApiKeyError(NexusError):
     """DEEPSEEK_API_KEY is not configured. The message never contains the key."""
 
 
+class ConversationNotFound(NexusError):
+    """No such conversation id for this agent."""
+
+
+class PaidCallsDisabled(NexusError):
+    """Paid calls are switched off by the operator (NEXUS_DISABLE_PAID_CALLS=1).
+
+    Raised *before* any reservation or HTTP request, so nothing is charged.
+    """
+
+
 # --------------------------------------------------------------------------- #
 # LLM transport
 # --------------------------------------------------------------------------- #

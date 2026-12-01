@@ -1,0 +1,9 @@
+{
+  "founder": "Nazir Samaan",
+  "timezone": "Asia/Brunei (UTC+8)",
+  "language": "English",
+  "tone": "direct, no filler, no restating the question",
+  "currency": "BND",
+  "reporting": "show tokens and cost after each step",
+  "budget_style": "prefers cheap Flash calls; Pro only with a stated reason"
+}

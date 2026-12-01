@@ -1,0 +1,37 @@
+# Atlas agent configuration.
+agent: atlas
+role: CEO
+reports_to: founder
+
+# Model policy. The router in app/llm/router.py enforces this; it is not a prompt.
+default_model: deepseek-flash
+pro_allowed_when:
+  - multi_step_reasoning
+  - architecture_design
+  - financial_analysis
+  - legal_analysis
+  - hard_debugging
+
+max_tokens: 900
+token_budget_per_task: 12000
+history_limit: 20
+
+# Deny-by-default tool policy. Empty in Phase 1: Atlas chats, it does not act.
+allowed_tools: []
+forbidden_actions:
+  - send_email
+  - post_social
+  - spend_money
+  - deploy_production
+  - delete_files
+  - network_access
+
+approval_required_for:
+  - external_communication
+  - purchase_or_payment
+  - production_deploy
+  - destructive_action
+  - network_access_outside_allowlist
+  - spend_above_threshold
+
+reviewer: founder

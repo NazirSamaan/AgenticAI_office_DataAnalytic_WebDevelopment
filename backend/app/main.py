@@ -1,29 +1,46 @@
 """FastAPI entry point.
 
-Run:  .venv\\Scripts\\python -m uvicorn app.main:app --reload --port 8000
-       (from the backend/ directory, with backend/.env in place)
+Run (from backend/, with backend/.env in place):
+    ..\\.venv\\Scripts\\python.exe -m uvicorn app.main:app --reload --port 8000
 
-Atlas chat endpoints arrive in Step 4; this step exposes health, model
-metadata and live budget reporting so the engines can be verified end to end.
+Atlas chat arrives in Step 4. The browser only ever talks to this server; the
+DeepSeek key never leaves the backend.
 """
 
 from __future__ import annotations
 
+import json
 import logging
 from contextlib import asynccontextmanager
+from typing import Literal
 
-from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse
+import httpx
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
 
 from app import __version__
+from app.agents.atlas import AtlasService
+from app.agents.profile import AgentProfile
 from app.budget.ledger import BudgetEngine
-from app.config import load_budget, load_models, load_schedule
+from app.config import REPO_ROOT, load_budget, load_models, load_schedule
+from app.db.conversations import ConversationStore
 from app.db.migrate import apply_migrations
-from app.errors import NexusError
+from app.errors import ConversationNotFound, NexusError
 from app.llm.client import LLMService
+from app.llm.router import ModelRouter
 from app.settings import Settings, get_settings
 
 logger = logging.getLogger("nexus")
+
+
+class ChatRequest(BaseModel):
+    message: str = Field(min_length=1, max_length=8000)
+    conversation_id: str | None = None
+    complexity: Literal["routine", "standard", "hard"] = "routine"
+    task_kind: str = Field(default="chat", max_length=64)
+    critical: bool = False
 
 
 def configure_logging(level: str) -> None:
@@ -33,7 +50,11 @@ def configure_logging(level: str) -> None:
     )
 
 
-def create_app(settings: Settings | None = None) -> FastAPI:
+def create_app(
+    settings: Settings | None = None,
+    *,
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> FastAPI:
     settings = settings or get_settings()
     configure_logging(settings.nexus_log_level)
 
@@ -49,18 +70,29 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
         api_key = settings.require_api_key()  # raises a clear, key-free error
         budget = BudgetEngine(settings.db_path, budget_cfg, schedule_cfg.utc_offset_hours)
-        service = (
+        profile = AgentProfile.load("atlas")
+        store = ConversationStore(settings.db_path)
+        router = ModelRouter(models_cfg, budget_cfg, budget)
+
+        llm = (
             LLMService(
                 api_key=api_key,
                 models_cfg=models_cfg,
                 budget_cfg=budget_cfg,
                 budget=budget,
                 schedule_cfg=schedule_cfg,
+                transport=transport,
+                allow_paid_calls=not settings.nexus_disable_paid_calls,
             )
             if api_key
             else None
         )
-        if service is None:
+        atlas = (
+            AtlasService(llm=llm, profile=profile, store=store, router=router)
+            if llm is not None
+            else None
+        )
+        if atlas is None:
             logger.warning(
                 "DEEPSEEK_API_KEY is not set; the UI can start but paid calls will fail."
             )
@@ -70,14 +102,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         app.state.budget_cfg = budget_cfg
         app.state.schedule = schedule_cfg
         app.state.budget = budget
-        app.state.llm = service
+        app.state.router = router
+        app.state.profile = profile
+        app.state.store = store
+        app.state.llm = llm
+        app.state.atlas = atlas
 
         logger.info("Nexus AI Office %s ready. Data dir: %s", __version__, settings.nexus_data_dir)
         try:
             yield
         finally:
-            if service is not None:
-                await service.aclose()
+            if llm is not None:
+                await llm.aclose()
 
     app = FastAPI(title="Nexus AI Office", version=__version__, lifespan=lifespan)
 
@@ -88,12 +124,27 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             content={"error": type(exc).__name__, "detail": str(exc)},
         )
 
+    def require_atlas(request: Request) -> AtlasService:
+        atlas = request.app.state.atlas
+        if atlas is None:
+            raise HTTPException(
+                status_code=503,
+                detail=(
+                    "DEEPSEEK_API_KEY is not configured. Put it in backend/.env and restart."
+                ),
+            )
+        return atlas
+
+    # ------------------------------------------------------------------ #
+    # system
+    # ------------------------------------------------------------------ #
     @app.get("/health")
     async def health(request: Request) -> dict:
         return {
             "status": "ok",
             "version": __version__,
             "key_present": request.app.state.llm is not None,
+            "paid_calls_allowed": request.app.state.settings.nexus_disable_paid_calls is False,
             "db": str(request.app.state.settings.db_path),
             "docs_retrieved": request.app.state.models.docs.retrieved,
         }
@@ -123,6 +174,95 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.get("/api/budget/requests")
     async def budget_requests(request: Request, limit: int = 25) -> dict:
         return {"requests": request.app.state.budget.recent_requests(limit=min(limit, 200))}
+
+    # ------------------------------------------------------------------ #
+    # Atlas
+    # ------------------------------------------------------------------ #
+    @app.get("/api/atlas/profile")
+    async def atlas_profile(request: Request) -> dict:
+        profile: AgentProfile = request.app.state.profile
+        return {
+            "name": profile.name,
+            "role": profile.role,
+            "max_tokens": profile.max_tokens,
+            "history_limit": profile.history_limit,
+            "allowed_tools": profile.config.get("allowed_tools", []),
+            "forbidden_actions": profile.config.get("forbidden_actions", []),
+            "memory": profile.memory.summary(),
+        }
+
+    @app.post("/api/atlas/chat")
+    async def atlas_chat(request: Request, body: ChatRequest) -> dict:
+        atlas = require_atlas(request)
+        result = await atlas.chat(
+            message=body.message,
+            conversation_id=body.conversation_id,
+            complexity=body.complexity,
+            task_kind=body.task_kind,
+            critical=body.critical,
+        )
+        return result.as_dict()
+
+    @app.post("/api/atlas/stream")
+    async def atlas_stream(request: Request, body: ChatRequest) -> StreamingResponse:
+        atlas = require_atlas(request)
+
+        async def events():
+            try:
+                async for event in atlas.stream(
+                    message=body.message,
+                    conversation_id=body.conversation_id,
+                    complexity=body.complexity,
+                    task_kind=body.task_kind,
+                    critical=body.critical,
+                ):
+                    yield f"data: {json.dumps(event)}\n\n"
+            except NexusError as exc:
+                payload = {"type": "error", "error": type(exc).__name__, "detail": str(exc)}
+                yield f"data: {json.dumps(payload)}\n\n"
+            except Exception:  # noqa: BLE001 - never leak internals to the browser
+                logger.exception("Atlas stream failed")
+                payload = {
+                    "type": "error",
+                    "error": "InternalError",
+                    "detail": "Unexpected server error; see backend logs.",
+                }
+                yield f"data: {json.dumps(payload)}\n\n"
+
+        return StreamingResponse(
+            events(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
+
+    @app.get("/api/atlas/conversations")
+    async def conversations(request: Request, limit: int = 25) -> dict:
+        store: ConversationStore = request.app.state.store
+        return {"conversations": store.list(limit=min(limit, 100))}
+
+    @app.get("/api/atlas/conversations/{conversation_id}")
+    async def conversation(request: Request, conversation_id: str) -> dict:
+        store: ConversationStore = request.app.state.store
+        try:
+            meta = store.get(conversation_id)
+        except ConversationNotFound:
+            meta = None
+        if meta is None:
+            raise HTTPException(status_code=404, detail="Unknown conversation")
+        return {"conversation": meta, "messages": store.messages(conversation_id)}
+
+    # ------------------------------------------------------------------ #
+    # static UI (built with `npm run build` in frontend/)
+    # ------------------------------------------------------------------ #
+    dist = REPO_ROOT / "frontend" / "dist"
+    if dist.is_dir():
+        app.mount("/", StaticFiles(directory=str(dist), html=True), name="ui")
+    else:
+        logger.warning(
+            "UI bundle not found at %s. Run `npm install && npm run build` in frontend/ "
+            "to serve the chat app; the JSON API works either way.",
+            dist,
+        )
 
     return app
 

@@ -1,0 +1,206 @@
+import { useEffect, useRef, useState } from "react";
+import { fetchBudget, streamChat } from "./api";
+import type { BudgetStatus, Complexity, Routing, Usage } from "./types";
+
+interface Message {
+  role: "user" | "assistant";
+  content: string;
+  routing?: Routing;
+  usage?: Usage;
+  cost_bnd?: number;
+  pending?: boolean;
+}
+
+function patchLast(list: Message[], patch: Partial<Message>): Message[] {
+  if (list.length === 0) return list;
+  const copy = list.slice();
+  const index = copy.length - 1;
+  copy[index] = { ...copy[index], ...patch };
+  return copy;
+}
+
+function routingLabel(routing?: Routing): string {
+  if (!routing) return "";
+  const effort = routing.thinking ? (routing.reasoning_effort ?? "on") : "off";
+  return `${routing.model} · thinking ${effort}`;
+}
+
+const money = (value: number) => value.toFixed(4);
+
+export default function App() {
+  const [messages, setMessages] = useState<Message[]>([]);
+  const [input, setInput] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [conversationId, setConversationId] = useState<string | null>(null);
+  const [budget, setBudget] = useState<BudgetStatus | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [complexity, setComplexity] = useState<Complexity>("routine");
+  const logRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    fetchBudget().then(setBudget).catch(() => undefined);
+  }, []);
+
+  useEffect(() => {
+    logRef.current?.scrollTo({ top: logRef.current.scrollHeight, behavior: "smooth" });
+  }, [messages]);
+
+  async function send() {
+    const text = input.trim();
+    if (!text || busy) return;
+
+    setError(null);
+    setBusy(true);
+    setInput("");
+    setMessages((current) => [
+      ...current,
+      { role: "user", content: text },
+      { role: "assistant", content: "", pending: true },
+    ]);
+
+    let accumulated = "";
+    try {
+      for await (const event of streamChat({
+        message: text,
+        conversation_id: conversationId,
+        complexity,
+      })) {
+        if (event.type === "routing") {
+          setMessages((current) => patchLast(current, { routing: event.routing }));
+        } else if (event.type === "delta") {
+          accumulated += event.text ?? "";
+          setMessages((current) => patchLast(current, { content: accumulated }));
+        } else if (event.type === "done") {
+          if (event.conversation_id) setConversationId(event.conversation_id);
+          setMessages((current) =>
+            patchLast(current, {
+              content: event.reply ?? accumulated,
+              usage: event.usage,
+              cost_bnd: event.cost_bnd,
+              pending: false,
+            }),
+          );
+        } else if (event.type === "error") {
+          setError(event.detail ?? event.error ?? "Unknown error");
+          setMessages((current) => patchLast(current, { pending: false }));
+        }
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+      setMessages((current) => patchLast(current, { pending: false }));
+    } finally {
+      setBusy(false);
+      fetchBudget().then(setBudget).catch(() => undefined);
+    }
+  }
+
+  function reset() {
+    setMessages([]);
+    setConversationId(null);
+    setError(null);
+  }
+
+  const usedRatio = budget ? Math.min(1, budget.month_spend_bnd / budget.preferred_bnd) : 0;
+
+  return (
+    <div className="app">
+      <header className="header">
+        <div className="brand">
+          <h1>Nexus AI Office</h1>
+          <span className="subtitle">Atlas · CEO</span>
+        </div>
+        <div className="budget">
+          {budget ? (
+            <>
+              <div className="budget-line">
+                <span>
+                  {budget.month}: BND {money(budget.month_spend_bnd)} / {budget.preferred_bnd.toFixed(2)}
+                </span>
+                <span className="muted">
+                  cap {budget.hard_cap_bnd.toFixed(2)} · today {money(budget.day_spend_bnd)} /{" "}
+                  {budget.daily_target_bnd.toFixed(2)}
+                </span>
+              </div>
+              <div className="bar">
+                <div className="bar-fill" style={{ width: `${usedRatio * 100}%` }} />
+              </div>
+            </>
+          ) : (
+            <span className="muted">budget unavailable</span>
+          )}
+        </div>
+        <button className="ghost" onClick={reset} disabled={busy || messages.length === 0}>
+          New chat
+        </button>
+      </header>
+
+      <main className="log" ref={logRef}>
+        {messages.length === 0 && (
+          <div className="empty">
+            <p>Atlas is ready. Routine chat runs on Flash with thinking off; the router logs every upgrade.</p>
+            <p className="muted">Nothing is running while idle, so idle time costs nothing.</p>
+          </div>
+        )}
+
+        {messages.map((message, index) => (
+          <article key={index} className={`bubble ${message.role}`}>
+            <div className="who">{message.role === "user" ? "Founder" : "Atlas"}</div>
+            <div className="content">
+              {message.content}
+              {message.pending && <span className="cursor">▍</span>}
+            </div>
+            {message.role === "assistant" && message.routing && (
+              <footer className="meta">
+                <span className="chip" title={message.routing.reason}>
+                  {routingLabel(message.routing)}
+                </span>
+                {message.usage && (
+                  <span className="muted">
+                    in {message.usage.prompt_tokens} · out {message.usage.completion_tokens}
+                    {message.usage.reasoning_tokens > 0 &&
+                      ` (reasoning ${message.usage.reasoning_tokens})`}
+                    {" · "}BND {money(message.cost_bnd ?? 0)}
+                  </span>
+                )}
+              </footer>
+            )}
+          </article>
+        ))}
+
+        {error && <div className="error">{error}</div>}
+      </main>
+
+      <footer className="composer">
+        <textarea
+          value={input}
+          placeholder="Message Atlas…"
+          onChange={(event) => setInput(event.target.value)}
+          onKeyDown={(event) => {
+            if (event.key === "Enter" && !event.shiftKey) {
+              event.preventDefault();
+              void send();
+            }
+          }}
+          rows={2}
+        />
+        <div className="composer-side">
+          <label className="muted">
+            effort
+            <select
+              value={complexity}
+              onChange={(event) => setComplexity(event.target.value as Complexity)}
+              disabled={busy}
+            >
+              <option value="routine">routine (flash, no thinking)</option>
+              <option value="standard">standard (flash, low)</option>
+              <option value="hard">hard (router decides)</option>
+            </select>
+          </label>
+          <button onClick={() => void send()} disabled={busy || input.trim().length === 0}>
+            {busy ? "Working…" : "Send"}
+          </button>
+        </div>
+      </footer>
+    </div>
+  );
+}

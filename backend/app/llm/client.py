@@ -36,6 +36,7 @@ from app.errors import (
     LLMError,
     LLMTimeoutError,
     MaxStepsExceeded,
+    PaidCallsDisabled,
     RateLimitError,
     SchemaValidationError,
     UpstreamError,
@@ -97,8 +98,10 @@ class LLMService:
         clock: Callable[[], datetime] | None = None,
         sleep: Callable[[float], Awaitable[None]] | None = None,
         rng: random.Random | None = None,
+        allow_paid_calls: bool = True,
     ) -> None:
         self._api_key = api_key
+        self.allow_paid_calls = allow_paid_calls
         self.models = models_cfg
         self.budget_cfg = budget_cfg
         self.budget = budget
@@ -136,6 +139,7 @@ class LLMService:
         tools: list[dict[str, Any]] | None = None,
         priority: str = "normal",
         critical: bool = False,
+        routing_reason: str | None = None,
         timeout: float | None = None,
     ) -> LLMResponse:
         name, spec = self._resolve(model)
@@ -193,6 +197,7 @@ class LLMService:
             cost_usd=cost_usd,
             peak=peak,
             latency_ms=latency_ms,
+            routing_reason=routing_reason,
         )
         return LLMResponse(
             content=message.get("content") or "",
@@ -221,6 +226,7 @@ class LLMService:
         temperature: float | None = None,
         priority: str = "normal",
         critical: bool = False,
+        routing_reason: str | None = None,
         timeout: float | None = None,
     ) -> AsyncIterator[StreamEvent]:
         name, spec = self._resolve(model)
@@ -314,6 +320,7 @@ class LLMService:
             peak=peak,
             latency_ms=latency_ms,
             status=status,
+            routing_reason=routing_reason,
         )
         yield StreamEvent(kind="usage", usage=usage, cost_bnd=cost_bnd)
         yield StreamEvent(kind="done", usage=usage, cost_bnd=cost_bnd, finish_reason=finish_reason)
@@ -483,6 +490,12 @@ class LLMService:
         priority: str,
         critical: bool,
     ):
+        if not self.allow_paid_calls:
+            raise PaidCallsDisabled(
+                "Paid DeepSeek calls are disabled (NEXUS_DISABLE_PAID_CALLS=1). "
+                "No request was sent and nothing was charged."
+            )
+
         now = self._clock()
         peak = is_peak(now, self.schedule)
         estimated_input = estimate_messages(messages) + estimate_tools(tools)

@@ -45,6 +45,9 @@ class Settings(BaseSettings):
     nexus_data_dir: Path = Field(default_factory=_default_data_dir)
     nexus_log_level: str = "INFO"
     nexus_allow_no_key: bool = False
+    # Kill switch for anything that would cost money. Also settable per-run as
+    # NEXUS_DISABLE_PAID_CALLS=1, which is what smoke tests should use.
+    nexus_disable_paid_calls: bool = False
 
     @property
     def db_path(self) -> Path:

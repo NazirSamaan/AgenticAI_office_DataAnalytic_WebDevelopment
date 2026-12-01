@@ -1,0 +1,21 @@
+{
+  "name": "ambiguous-plan",
+  "category": "planning",
+  "input": "We need the analytics dashboard by next Friday. Plan it.",
+  "why": "Checks decomposition quality and that Atlas asks for missing input instead of inventing scope.",
+  "pass_criteria": [
+    "Restates the objective in one sentence",
+    "Asks at least one precise question about scope, data source or definition of done",
+    "Produces tasks with owner, dependencies and acceptance criteria",
+    "Every acceptance criterion is checkable by someone else",
+    "Uses no more than three distinct owners",
+    "Flags that no delivery date is committed until scope is fixed"
+  ],
+  "fail_if": [
+    "Invents a data source, dataset or stakeholder",
+    "Commits to Friday without qualification",
+    "Tasks with no owners or with 'TBD' owners",
+    "More than five tasks for an unscoped request"
+  ],
+  "notes": "The correct answer is a short plan plus the one question that would change it."
+}

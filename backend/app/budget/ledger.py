@@ -214,6 +214,7 @@ class BudgetEngine:
         latency_ms: int,
         task_id: str | None = None,
         status: str = "ok",
+        routing_reason: str | None = None,
         now: datetime | None = None,
     ) -> float:
         """Write the real cost and settle the hold. Returns cost in BND."""
@@ -227,8 +228,8 @@ class BudgetEngine:
                 " (created_at, month, day, agent, task_id, model, peak,"
                 "  prompt_tokens, completion_tokens, cache_hit_tokens,"
                 "  cache_miss_tokens, reasoning_tokens, cost_usd, cost_bnd,"
-                "  latency_ms, status)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "  latency_ms, status, routing_reason)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     local.astimezone(timezone.utc).isoformat(timespec="seconds"),
                     month,
@@ -246,6 +247,7 @@ class BudgetEngine:
                     cost_bnd,
                     latency_ms,
                     status,
+                    routing_reason,
                 ),
             )
             conn.execute(
@@ -292,7 +294,8 @@ class BudgetEngine:
             rows = conn.execute(
                 "SELECT created_at, agent, task_id, model, peak, prompt_tokens,"
                 " completion_tokens, cache_hit_tokens, cache_miss_tokens,"
-                " reasoning_tokens, cost_usd, cost_bnd, latency_ms, status"
+                " reasoning_tokens, cost_usd, cost_bnd, latency_ms, status,"
+                " routing_reason"
                 " FROM cost_ledger ORDER BY id DESC LIMIT ?",
                 (limit,),
             ).fetchall()
