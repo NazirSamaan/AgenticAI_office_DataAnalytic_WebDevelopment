@@ -131,7 +131,7 @@ class AtlasPlanner:
                 "model": response.model,
                 "prompt_tokens": response.usage.prompt_tokens,
                 "completion_tokens": response.usage.completion_tokens,
-                "cost_bnd": response.cost_bnd,
+                "cost_bnd": round(spent_now, 8),
                 "routing_reason": decision.reason,
             },
         }
@@ -250,6 +250,7 @@ class AtlasPlanner:
     ) -> dict[str, Any]:
         decision = self.router.route(complexity="standard", task_kind="review")
         prompt = self._review_prompt(objective, results)
+        before = self.budget.snapshot().month_spend_bnd
         data, response = await self.llm.complete_json(
             schema=REVIEW_SCHEMA,
             agent=self.profile.name,
@@ -263,6 +264,11 @@ class AtlasPlanner:
             reasoning_effort=decision.reasoning_effort,
             routing_reason=decision.reason,
         )
+        # complete_json may make a repair call; the budget delta is the only
+        # honest number, the final response alone understates the cost.
+        spent = round(
+            max(0.0, self.budget.snapshot().month_spend_bnd - before), 10
+        )
         data["findings"] = list(data.get("findings") or [])[:MAX_REVIEW_FINDINGS]
         return {
             "review": data,
@@ -270,7 +276,7 @@ class AtlasPlanner:
                 "model": response.model,
                 "prompt_tokens": response.usage.prompt_tokens,
                 "completion_tokens": response.usage.completion_tokens,
-                "cost_bnd": response.cost_bnd,
+                "cost_bnd": spent,
                 "routing_reason": decision.reason,
             },
         }
@@ -305,24 +311,31 @@ class AtlasPlanner:
             "Review the delivered work for this objective:",
             objective.strip(),
             "",
-            "Results, newest last:",
+            "Results, in task order. Each result shows its acceptance criteria and its",
+            "actual output; judge the output against the criteria, not against effort:",
         ]
         for index, item in enumerate(results):
             output = " ".join(str(item.get("output") or "").split())
+            description = " ".join(str(item.get("description") or "").split())
             lines.append(
                 f"[{index}] task={item.get('subject')} owner={item.get('assignee')} "
                 f"status={item.get('status')}"
             )
-            lines.append(output[:700] or "(empty output)")
+            if description:
+                lines.append(f"acceptance/context: {description[:700]}")
+            lines.append(output[:1200] or "(empty output)")
             lines.append("")
         lines.extend(
             [
                 "Decide whether the results satisfy the objective.",
                 "verdict is 'pass' only when every task genuinely covers its acceptance",
-                "criteria. Use 'needs_revision' when a bounded correction could fix it,",
-                "and 'fail' when the work cannot meet the objective at all. Otherwise",
-                "list at most three concrete, minimal corrections, each tied to the",
-                "index of the result that fails.",
+                "criteria and the deliverables are mutually consistent (for example,",
+                "identifier codes in a checklist must exist in the requirements).",
+                "Use 'needs_revision' when a bounded correction could fix it, and 'fail'",
+                "when the work cannot meet the objective at all. List at most three",
+                "concrete, minimal corrections, each tied to the index of the result.",
+                "Do not pass work that is truncated, missing a deliverable, or invents",
+                "identifiers that the upstream documents do not define.",
                 "Return json only with: verdict (pass|needs_revision|fail), summary,",
                 "findings[{task_index, issue, required_fix}].",
             ]

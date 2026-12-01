@@ -93,34 +93,56 @@ class AgentTaskRunner:
         )
 
     def _upstream(self, task: Mapping[str, Any]) -> str:
-        """Outputs of the tasks this one depends on, bounded for the prompt.
+        """Outputs of this task's *transitive* prerequisites, bounded.
 
-        Shared memory keeps a short snippet of every outcome; a dependent task
-        also needs the actual upstream deliverable to work from. Both are
-        capped so this cannot become an unbounded token sink.
+        Direct dependencies alone are not enough: a checklist that depends on
+        the second half of a requirements document must still see the first
+        half, or it invents its own identifiers. Nearest prerequisites first,
+        then their prerequisites, with a hard character budget so this cannot
+        become an unbounded token sink.
         """
         if self.tasks is None:
             return ""
-        dependencies = [str(item) for item in task.get("dependencies") or []]
-        if not dependencies:
+        queue = [str(item) for item in task.get("dependencies") or []]
+        if not queue:
             return ""
+
+        ordered = []
+        seen: set[str] = set()
+        while queue:
+            task_id = queue.pop(0)
+            if task_id in seen:
+                continue
+            seen.add(task_id)
+            node = self.tasks.get(task_id)
+            if node is None:
+                continue
+            ordered.append(node)
+            queue.extend(
+                str(item) for item in node.get("dependencies") or [] if item not in seen
+            )
+
         blocks: list[str] = []
         used = 0
-        for task_id in dependencies:
-            upstream = self.tasks.get(task_id)
-            if not upstream or not upstream.get("output"):
+        for upstream in ordered:
+            if not upstream.get("output"):
                 continue
             text = " ".join(str(upstream["output"]).split())
-            snippet = text[:800]
+            snippet = text[:3000]
             header = f"### Upstream task: {upstream['subject']} ({upstream['status']})"
             block = f"{header}\n{snippet}"
-            if used + len(block) > 2400:
+            if used + len(block) > 6000:
                 break
             blocks.append(block)
             used += len(block)
         if not blocks:
             return ""
-        return "## Upstream work you depend on (bounded)\n" + "\n\n".join(blocks)
+        return (
+            "## Upstream work you depend on (bounded)\n"
+            "Reuse any identifier codes (for example FR-01, NFR-02) from these "
+            "deliverables exactly; never invent a replacement set.\n\n"
+            + "\n\n".join(blocks)
+        )
 
     def _system_prompt(self, task: Mapping[str, Any]) -> str:
         base = self.profile.build_system_prompt()
@@ -150,6 +172,7 @@ class AgentTaskRunner:
             [
                 "",
                 "Return the finished work product itself, not a plan for it.",
+                "If the task refers to identifiers from an upstream deliverable, use them verbatim.",
                 "If the task cannot be done within your authority, say so plainly and name what is missing.",
             ]
         )

@@ -143,10 +143,14 @@ class ScriptedLLM:
         plan: dict[str, Any] | None = PLAN,
         reviews: list[dict[str, Any]] | None = None,
         answer: str = "STUB RESULT",
+        broken_reviews: int = 0,
     ) -> None:
         self.plan = plan
         self.reviews = list(reviews if reviews is not None else [REVIEW_PASS])
         self.answer = answer
+        # Emit invalid JSON this many times before a valid review, to exercise
+        # the structured-output repair path (and its cost).
+        self.broken_reviews = broken_reviews
         self.calls: list[dict[str, Any]] = []
 
     def handler(self, request: httpx.Request) -> httpx.Response:
@@ -160,8 +164,12 @@ class ScriptedLLM:
         if "Return json only, matching this schema" in text:
             content = json.dumps(self.plan if self.plan is not None else {})
         elif "Review the delivered work" in text:
-            review = self.reviews.pop(0) if len(self.reviews) > 1 else self.reviews[0]
-            content = json.dumps(review)
+            if self.broken_reviews > 0:
+                self.broken_reviews -= 1
+                content = '{"verdict": "pa'  # truncated JSON, forces one repair
+            else:
+                review = self.reviews.pop(0) if len(self.reviews) > 1 else self.reviews[0]
+                content = json.dumps(review)
         else:
             content = self.answer
         return httpx.Response(200, json=completion(content))
@@ -636,6 +644,59 @@ async def test_a_dependent_task_receives_the_upstream_output(db_path: Path) -> N
     assert "REQUIREMENTS BODY" in prompts[1]
 
 
+async def test_a_third_stage_task_receives_transitive_upstream_outputs(
+    db_path: Path,
+) -> None:
+    prompts: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content)
+        text = payload["messages"][-1]["content"]
+        prompts.append(text)
+        if "Delegated task: T1" in text:
+            return httpx.Response(200, json=completion("T1 REQUIREMENTS FR-01 FR-02"))
+        if "Delegated task: T2" in text:
+            return httpx.Response(200, json=completion("T2 DATA DR-01"))
+        return httpx.Response(200, json=completion("T3 CHECKLIST QC-01"))
+
+    stack = build_stack(db_path, handler=handler)
+    first = stack.tasks.create(subject="T1 requirements", assignee="stub_a")
+    second = stack.tasks.create(
+        subject="T2 data", assignee="stub_b", dependencies=[first["id"]]
+    )
+    stack.tasks.create(
+        subject="T3 checklist", assignee="stub_a", dependencies=[second["id"]]
+    )
+    summary = await stack.engine.drain()
+    await stack.aclose()
+
+    assert summary["completed"] == 3
+    third_prompt = prompts[2]
+    # The third task depends only on T2, but must see T1 as well.
+    assert "T1 REQUIREMENTS FR-01 FR-02" in third_prompt
+    assert "T2 DATA DR-01" in third_prompt
+    assert "Reuse any identifier codes" in third_prompt
+
+
+def test_the_review_prompt_checks_acceptance_and_identifiers() -> None:
+    prompt = AtlasPlanner._review_prompt(  # type: ignore[arg-type]
+        None,
+        "objective",
+        [
+            {
+                "subject": "T1",
+                "assignee": "stub_a",
+                "status": "completed",
+                "description": "Acceptance criteria:\n- show kWh",
+                "output": "FR-01 shows kWh",
+            }
+        ],
+    )
+    assert "acceptance/context" in prompt
+    assert "acceptance criteria" in prompt
+    assert "invents" in prompt and "identifiers" in prompt
+
+
 async def test_paid_request_concurrency_never_exceeds_two(db_path: Path) -> None:
     active = 0
     peak = 0
@@ -716,6 +777,10 @@ async def test_objective_end_to_end_with_two_stub_agents(db_path: Path) -> None:
     assert result["estimate"]["total_bnd"] > 0
     assert result["reviewer"]["prompt_tokens"] > 0
     assert result["reviewer"]["cost_bnd"] > 0
+    ledger_total = round(
+        sum(row["cost_bnd"] for row in stack.budget.recent_requests(limit=100)), 10
+    )
+    assert result["spent_bnd"] == pytest.approx(ledger_total, abs=1e-7)
 
     deliverables = result["deliverables"]
     assert len(deliverables) == 2
@@ -735,6 +800,28 @@ async def test_objective_end_to_end_with_two_stub_agents(db_path: Path) -> None:
     actions = [entry["action"] for entry in stack.audit.recent(limit=100)]
     assert "objective.accepted" in actions
     assert "objective.finished" in actions
+
+
+async def test_objective_accounting_includes_structured_output_repairs(
+    db_path: Path,
+) -> None:
+    scripted = ScriptedLLM(broken_reviews=1)
+    stack = build_stack(db_path, handler=scripted.handler)
+
+    result = await stack.objectives.submit(
+        "Create a requirements document and QA checklist.", max_cost_bnd=0.05, urgent=True
+    )
+    ledger = stack.budget.recent_requests(limit=100)
+    ledger_total = round(sum(row["cost_bnd"] for row in ledger), 10)
+    await stack.aclose()
+
+    # plan (1) + two tasks (2) + review with one repair (2)
+    assert len(ledger) == 5
+    assert result["spent_bnd"] == pytest.approx(ledger_total, abs=1e-7)
+    per_review = ledger[0]["cost_bnd"]  # last row is the repaired review
+    assert result["reviewer"]["cost_bnd"] > per_review, (
+        "reviewer cost must include the truncated attempt, not just the repair"
+    )
 
 
 async def test_objective_repairs_after_a_needs_revision_review(db_path: Path) -> None:

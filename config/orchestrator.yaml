@@ -31,7 +31,7 @@ orchestrator:
   max_review_rounds: 1
   # Planning and review produce structured JSON; 900 tokens (the chat limit)
   # can cut the JSON mid-string. This is the ceiling for those two calls.
-  planner_max_tokens: 1600
+  planner_max_tokens: 2000
   # Hard ceiling on any single objective run, in BND. A caller may ask for a
   # lower cap; the backend refuses anything above this.
   max_objective_cost_bnd: 1.00

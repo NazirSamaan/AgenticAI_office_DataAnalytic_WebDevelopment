@@ -112,6 +112,10 @@ class ObjectiveService:
         context = self.projects.context(
             project_id, objective, max_chars=self.memory_max_chars
         )
+        # Authoritative spend accounting: the budget ledger delta covers the
+        # planner (including a structured-output repair call), every task, and
+        # both review calls. Per-response cost is an undercount.
+        spend_at_start = self.budget.snapshot().month_spend_bnd
         plan_result = await self.planner.plan(
             objective,
             allowed_agents=self.allowed_agents,
@@ -131,7 +135,7 @@ class ObjectiveService:
             importance=4,
         )
 
-        spent = plan_result["planner"]["cost_bnd"]
+        spent = self._spent_since(spend_at_start)
         all_task_ids = list(plan_id_map.values())
         rounds = 0
         batch_summaries: list[dict[str, Any]] = []
@@ -147,7 +151,7 @@ class ObjectiveService:
                 break
             summary = await self.orchestrator.drain(max_cost_bnd=remaining)
             batch_summaries.append(summary)
-            spent = round(spent + float(summary.get("cost_bnd") or 0.0), 10)
+            spent = self._spent_since(spend_at_start)
             rounds += 1
             if summary.get("dispatched", 0) == 0 or summary.get("refused"):
                 break
@@ -184,7 +188,7 @@ class ObjectiveService:
             review = review_result["review"]
             reviewer = review_result["reviewer"]
             review_performed = True
-            spent = round(spent + review_result["cost_bnd"], 10)
+            spent = self._spent_since(spend_at_start)
             if review["verdict"] == "pass" or repair_rounds >= self.max_review_rounds:
                 break
             repairs = await self._create_repairs(
@@ -197,6 +201,7 @@ class ObjectiveService:
             continue
 
         final_statuses = self._statuses(all_task_ids)
+        spent = self._spent_since(spend_at_start)
         completed = bool(final_statuses) and all(
             status == "completed" for status in final_statuses.values()
         )
@@ -460,6 +465,12 @@ class ObjectiveService:
             if task is not None:
                 statuses[task_id] = str(task["status"])
         return statuses
+
+    def _spent_since(self, start_bnd: float) -> float:
+        """Ledger delta since the objective began (authoritative spend)."""
+        return round(
+            max(0.0, self.budget.snapshot().month_spend_bnd - start_bnd), 10
+        )
 
     def _audit(
         self,
