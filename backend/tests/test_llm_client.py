@@ -456,3 +456,51 @@ async def test_reasoning_tokens_recorded_and_not_double_billed(
     prices = flash.pricing_per_1m_tokens_usd.off_peak
     expected = (200 * prices.cache_miss + 120 * prices.output) / 1_000_000
     assert response.cost_usd == pytest.approx(expected, rel=1e-9)
+
+# --------------------------------------------------------------------------- #
+# concurrency ceiling: at most 2 paid requests in flight
+# --------------------------------------------------------------------------- #
+async def test_at_most_two_paid_requests_run_at_once(
+    db_path, models_cfg, budget_cfg, schedule_cfg
+):
+    """The semaphore is a gate requirement, not a detail; prove it holds."""
+    import asyncio
+
+    active = 0
+    peak = 0
+    lock = asyncio.Lock()
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal active, peak
+        async with lock:
+            active += 1
+            peak = max(peak, active)
+        await asyncio.sleep(0.02)
+        async with lock:
+            active -= 1
+        return httpx.Response(200, json=completion("ok"))
+
+    service = build(
+        handler,
+        db_path=db_path,
+        models_cfg=models_cfg,
+        budget_cfg=budget_cfg,
+        schedule_cfg=schedule_cfg,
+    )
+
+    results = await asyncio.gather(
+        *(
+            service.complete(
+                agent="atlas",
+                messages=[{"role": "user", "content": f"call {index}"}],
+                max_tokens=32,
+            )
+            for index in range(6)
+        )
+    )
+    await service.aclose()
+
+    assert len(results) == 6
+    assert peak == 2, f"expected exactly 2 in flight, saw {peak}"
+    assert len(ledger_rows(db_path)) == 6
+    assert all(row["status"] == "ok" for row in ledger_rows(db_path))

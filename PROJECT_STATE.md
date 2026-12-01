@@ -1,7 +1,7 @@
 # PROJECT_STATE — Nexus AI Office
 
 **Owner:** Founder & Chairman (human). **CEO agent:** Atlas.
-**Last updated:** 2026-12-01 (Phase 1, after Step 6)
+**Last updated:** 2026-12-01 (Phase 1 gate confirmed, Step 7)
 **DeepSeek docs read:** 2026-12-01 — <https://api-docs.deepseek.com>
 Pages: Models & Pricing · Rate Limit & Isolation · Token & Token Usage · JSON Output · Tool Calls · Thinking Mode · Context Caching.
 
@@ -73,15 +73,21 @@ Pages: Models & Pricing · Rate Limit & Isolation · Token & Token Usage · JSON
   - **Bug the live test caught:** the SSE `routing` event was flat while the UI read `event.routing`, so no routing chip and no token/cost footer ever rendered. The event now carries the nested object as well; a regression assertion covers it. Cost also rounded to 4 dp (every turn read `0.0001`); it now shows 6 dp below one cent.
   - **Verified in-browser:** three replies rendered, chips and footers present on turns 2–3, zero console errors, and the conversation id survived a server restart (the fix was backend-only, so the page was never reloaded). Turn 1 has no footer on screen because it streamed before the fix; its data is in `messages` and `cost_ledger`.
   - **Not independently verified — the DeepSeek usage page.** The app records only the `usage` block the API returns, and I cannot read the account dashboard. The Founder should compare **USD 0.00033468** for these three turns; at this scale the dashboard may round to `$0.00`.
+- **Step 7 — Phase 1 gate confirmed:**
+  - Every master-prompt requirement was walked against code, tests and live records; the evidence is in the gate table below.
+  - `a205223` pushed to `main` after a repeat secret scan: 71 blobs, zero credential shapes, no `.env`/database/key files. Remote and local both `a205223`.
+  - Closed the one requirement that had no proof: `test_at_most_two_paid_requests_run_at_once` fires six mocked calls and asserts the peak in-flight count is exactly 2. Suite is now **93 passed**.
+  - No Phase 2 work was started. Atlas remains the only agent.
 
 ## In progress
 
-- Nothing mid-change. Phase 1 Steps 1–6 are complete; Step 7 (confirm the gate, report) is next.
+- Nothing mid-change. Phase 1 is complete and the gate is confirmed. Phase 2 has **not** started and will not until the Founder says so.
 
-## Next (Step 7, then Phase 2)
+## Next — after the Founder's explicit go-ahead
 
-1. Step 7: confirm the Phase-1 gate against the table below and report. No feature work before that.
-2. Phase 2 candidates: specialist agents (behind the same control plane), task queue, jailed subprocess sandbox for code execution.
+1. **Phase 2 is blocked on an instruction.** No additional agent is enabled.
+2. Then: specialist agents behind the same control plane, a task queue, and a jailed subprocess sandbox for code execution.
+3. Optional hardening: publish the audit head hash (external anchor), populate 2026 Chinese holidays, restore conversation history in the UI.
 
 ## Known issues / risks
 
@@ -89,8 +95,10 @@ Pages: Models & Pricing · Rate Limit & Isolation · Token & Token Usage · JSON
 - **Docker absent** → code execution (Phase 2+) must use a jailed subprocess with CPU/memory/time limits and no network. Stated plainly, not simulated.
 - `config/schedule.yaml → cn_public_holidays` is empty: Chinese holidays for 2026 are not verified yet. Empty list only makes cost estimates slightly pessimistic (safe direction).
 - Streaming: if the API returns no usage block, the ledger records `status='estimated_usage'` using the local estimator. That is marked, never presented as exact.
-- Repo is **public**. Phase 1 Steps 2–5 are committed and pushed to `main`; Step 6 is committed locally and awaits a push decision. `backend/.env` and the SQLite database are gitignored; no secrets are tracked.
+- Repo is **public**. Phase 1 is on `main` through `a205223`; the Step 7 report edit is one local commit on top and awaits a push decision. `backend/.env` and the SQLite database are gitignored; no secrets are tracked.
 - **Four** live paid requests exist: the Phase-1 turn plus the three Step 6 turns, **BND 0.0007473851** in total. No other paid traffic.
+- **The 2-request ceiling is per process.** Single-process Phase 1 is covered; a multi-worker deployment would need a shared limiter before it is safe.
+- **The UI does not restore history on reload.** Conversations persist in SQLite; the screen does not reload them. Cosmetic, but it is a real limitation.
 - **Audit chain limit, stated plainly:** `verify()` catches deletions and naive edits. Someone who drops the triggers *and* recomputes every hash leaves a self-consistent chain, and Phase 1 has no external anchor to catch that. A published head hash or an off-box copy would close it.
 - **Pre-existing rows in the live database:** four old user rows (ids 1, 3, 4, 5) predate the pre-flight fix. Only ids 3–5 are orphans — id 1 has an assistant reply. An earlier note called all four orphans; that was wrong by one. All four were left untouched, because rewriting history is what the audit log exists to prevent.
 - **Emergency stop is fail-safe but not fail-open-proof:** it is stored in the database, so it survives restarts. Clearing it requires a stated reason from an operator, which is audited.
@@ -144,11 +152,30 @@ Reasoning tokens: 0 in all four requests, so nothing to double-bill. Every other
 
 ## Phase 1 gate status
 
-| Requirement | Status |
-|---|---|
-| Atlas chat works live | ✅ three UI-driven Flash turns, thinking off, under a BND 0.02 cap |
-| Costs recorded correctly | ✅ reasoning tokens counted, not double-billed; per-turn records match the price sheet by hand |
-| Budget engine tests pass | ✅ 92 backend tests, all HTTP mocked |
-| Other agents enabled | ⛔ correctly none |
-| Audit log + emergency stop | ✅ append-only with hash chain; global stop and per-agent pause enforced pre-spend |
-| Live spend inside the cap | ✅ BND 0.0004321014 of 0.02 (2.2%), no open reservations |
+| Requirement (master prompt) | Status | Evidence |
+|---|---|---|
+| Model IDs, prices and schedule live only in config; docs date recorded | ✅ | `config/models.yaml` (retrieved 2026-12-01), `budget.yaml`, `schedule.yaml`; typed loaders in `app/config.py`; no IDs/prices in logic |
+| Official DeepSeek service: async, timeout, retries, breaker, streaming, typed errors | ✅ | `app/llm/client.py`; `test_llm_client.py`; live SSE run |
+| Cost tracker counts reasoning tokens once, no double-billing | ✅ | separate `reasoning_tokens` column; `test_tokens.py`, `test_pricing.py`; 4 live rows, 0 reasoning |
+| Budget 12 / 15 / 3 / 0.40 BND with atomic worst-case reserve before every paid call | ✅ | `app/budget/ledger.py` (WAL + `BEGIN IMMEDIATE`); `test_budget.py`; zero open reservations |
+| At most 2 concurrent paid requests | ✅ | `asyncio.Semaphore(2)` at `client.py:122`; six-call test asserts a peak of exactly 2 |
+| Router: routine → Flash, thinking off; Pro/high/max only with a logged reason | ✅ | `app/llm/router.py`; reason stored in `cost_ledger.routing_reason`; `test_router.py` |
+| Atlas only, chartered, no other agent enabled | ✅ | `agents/atlas/` (charter, prompt, config, schema, evals, memory); no other agent wired |
+| Chat UI streams; the browser never holds the key | ✅ | `frontend/src` → `/api/atlas/stream`; 3 UI-driven turns; zero console errors |
+| Append-only audit log | ✅ | `003_audit_controls.sql` triggers; SHA-256 chain in `app/db/audit.py`; `test_audit.py`; 3 live rows, chain valid |
+| Global emergency stop + per-agent pause, enforced before any spend | ✅ | `app/control.py`; guard in `check_can_pay`/`_reserve`; `test_controls.py`; browser check |
+| One real tiny live Flash conversation | ✅ | Step 6: 3 turns, 2,071 in / 385 out, USD 0.00033468, 2.2% of the BND 0.02 cap |
+| Secrets never printed, logged, committed or requested in chat | ✅ | scans (71 blobs, zero credential shapes); `.env` gitignored; `git ls-files` clean; key never leaves the server |
+| Repo stays public with no privacy change | ✅ | public `AgenticAI_office_DataAnalytic_WebDevelopment`; remote `main` = `a205223` |
+| Tests use mocked HTTP; live calls only when sanctioned | ✅ | 93 tests, all `MockTransport`; live runs were explicitly approved |
+| PROJECT_STATE.md kept current | ✅ | this file, updated at every step |
+
+## Missing or deferred (not part of the Phase 1 gate)
+
+- **Code-execution sandbox:** no Docker on this machine; Phase 1 needs none. Phase 2+ must use a jailed subprocess with CPU/memory/time limits and no network. Not built.
+- **Audit external anchor:** `verify()` catches deletion and naive edits, but a full rewrite with recomputed hashes is self-consistent. Publishing the head hash or keeping an off-box copy would close it. Deferred.
+- **2026 Chinese public holidays:** `config/schedule.yaml` list is empty, so peak pricing is assumed on those days. That over-estimates cost — safe direction.
+- **UI history restore:** the database keeps every turn, but a page reload starts a fresh on-screen thread. Cosmetic; deferred.
+- **Concurrency limiter is per process:** correct for the single-process Phase 1 server. A multi-worker deployment would need a shared limiter.
+- **Pro route never exercised live:** only tests cover it. Deliberate — routine traffic never justified Pro, and Pro requires the monthly Pro cap.
+- **Old rows left in place:** three orphan user messages (ids 3–5) plus the answered Phase-1 row (id 1) predate the pre-flight fix. Untouched on purpose.
