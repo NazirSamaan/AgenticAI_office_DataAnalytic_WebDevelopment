@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import logging
+import mimetypes
 from contextlib import asynccontextmanager
 from typing import Literal
 
@@ -33,6 +34,16 @@ from app.llm.router import ModelRouter
 from app.settings import Settings, get_settings
 
 logger = logging.getLogger("nexus")
+
+# Windows' registry often maps .js to text/plain, and Starlette's StaticFiles
+# trusts mimetypes.guess_type. A module script served as text/plain is refused
+# by every browser, which shows up as a blank page. Pin the types we ship.
+mimetypes.add_type("text/javascript", ".js")
+mimetypes.add_type("text/javascript", ".mjs")
+mimetypes.add_type("text/css", ".css")
+mimetypes.add_type("image/svg+xml", ".svg")
+mimetypes.add_type("application/json", ".json")
+mimetypes.add_type("application/wasm", ".wasm")
 
 
 class ChatRequest(BaseModel):

@@ -44,7 +44,7 @@ Pages: Models & Pricing · Rate Limit & Isolation · Token & Token Usage · JSON
   - `/api/atlas/chat`, `/api/atlas/stream` (SSE), `/api/atlas/profile`, `/api/atlas/conversations`, `/api/atlas/conversations/{id}`.
   - `frontend/`: React + Vite + TS chat UI — streaming tokens, routing chip (model · thinking effort, reason on hover), per-message token and BND readout, live monthly budget bar. `npm run build` → `frontend/dist`, which FastAPI mounts at `/`.
   - `NEXUS_DISABLE_PAID_CALLS=1`: **paid-call kill switch**. Refuses before reserving budget or touching the network; surfaced in `/health` as `paid_calls_allowed`.
-- **Verification:** `55 passed` (`pytest backend -q`, exit 0). `npm run build` → 32 modules, no TS errors. Live smoke test on :8014/:8015 with the kill switch on: `/health` reports `paid_calls_allowed: false`, chat returns `PaidCallsDisabled` 400, ledger rows unchanged.
+- **Verification:** `57 passed` (`pytest backend -q`, exit 0). `npm run build` → 32 modules, no TS errors. Live smoke test on :8014–:8020 with the kill switch on: `/health` reports `paid_calls_allowed: false`, chat returns `PaidCallsDisabled` 400, ledger rows unchanged. Browser check: UI renders, no console errors, bundle served as `text/javascript` (Windows' registry wants `text/plain`, which silently blanks the page — pinned in `main.py` and guarded by `test_static_ui.py`).
 - **First live DeepSeek call (Flash):** one real routine conversation, thinking off, peak pricing, `status=ok`. 446 prompt + 92 completion tokens, 0 reasoning tokens, **BND 0.0003152837**. Atlas replied correctly and stayed inside its charter (declined to act, stated the Phase-1 gate). Recorded in `cost_ledger` and `messages`.
 
 ## In progress

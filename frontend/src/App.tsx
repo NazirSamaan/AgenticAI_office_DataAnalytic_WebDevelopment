@@ -19,6 +19,15 @@ function patchLast(list: Message[], patch: Partial<Message>): Message[] {
   return copy;
 }
 
+/** A failed turn should not leave an empty "Atlas" bubble behind. */
+function dropEmptyLast(list: Message[]): Message[] {
+  const last = list[list.length - 1];
+  if (last && last.role === "assistant" && !last.content && last.pending) {
+    return list.slice(0, -1);
+  }
+  return patchLast(list, { pending: false });
+}
+
 function routingLabel(routing?: Routing): string {
   if (!routing) return "";
   const effort = routing.thinking ? (routing.reasoning_effort ?? "on") : "off";
@@ -66,6 +75,9 @@ export default function App() {
         complexity,
       })) {
         if (event.type === "routing") {
+          // The server has already persisted the user turn under this id, so
+          // adopt it immediately; otherwise a failed stream would orphan it.
+          if (event.conversation_id) setConversationId(event.conversation_id);
           setMessages((current) => patchLast(current, { routing: event.routing }));
         } else if (event.type === "delta") {
           accumulated += event.text ?? "";
@@ -82,12 +94,12 @@ export default function App() {
           );
         } else if (event.type === "error") {
           setError(event.detail ?? event.error ?? "Unknown error");
-          setMessages((current) => patchLast(current, { pending: false }));
+          setMessages((current) => dropEmptyLast(current));
         }
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
-      setMessages((current) => patchLast(current, { pending: false }));
+      setMessages((current) => dropEmptyLast(current));
     } finally {
       setBusy(false);
       fetchBudget().then(setBudget).catch(() => undefined);
