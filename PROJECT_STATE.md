@@ -1,7 +1,7 @@
 # PROJECT_STATE — Nexus AI Office
 
 **Owner:** Founder & Chairman (human). **CEO agent:** Atlas.
-**Last updated:** 2026-12-01 (Phase 2 Step 17A — sandbox verification attempted; session is danger-full-access, workspace-write still outstanding)
+**Last updated:** 2026-12-01 (Phase 2 Step 17A — root cause found: blank workspace-write session exists; old session still carries an approved danger escalation)
 **DeepSeek docs read:** 2026-12-01 — <https://api-docs.deepseek.com>
 Pages: Models & Pricing · Rate Limit & Isolation · Token & Token Usage · JSON Output · Tool Calls · Thinking Mode · Context Caching.
 
@@ -227,7 +227,7 @@ Pages: Models & Pricing · Rate Limit & Isolation · Token & Token Usage · JSON
        (This boots a DSH agent; it is a model-backed run, not part of the project API budget.)
     3. If it fails, copy the exact `[sandbox: file access denied]` path back.
   - **Spend:** **BND 0** additional. Cumulative unchanged at **57 requests, BND 0.0495789413**; remaining testing cap **BND 0.0504210587**.
-  - **Repo:** commits `48a150f`, `5f2a2c6`, `92ece22` remain **local only** (three ahead); `origin/main` is `7f6995b`.
+  - **Repo:** all Step 15–17A commits remain **local only**; `origin/main` is `7f6995b`.
   - **Outstanding mandatory items:** (1) genuine `workspace-write` run; (2) one live Atlas review of the upgraded files that returns `pass` (the current files have not been reviewed since the formatting upgrade; the last verdict was `fail` on the pre-upgrade formatting).
 - **Step 17A — attempted sandbox verification; workspace-write NOT achieved (no code change, no paid call).**
   - **Actual session mode:** `danger-full-access` (runtime context; approval prompts disabled). This is not a workspace-write session.
@@ -235,11 +235,27 @@ Pages: Models & Pricing · Rate Limit & Isolation · Token & Token Usage · JSON
   - **Pytest (same command requested):** **`186 passed`**, 1 warning, **18.76 s**, exit 0, **BND 0.00**. This is a valid functional result but **not** sandbox evidence, because the probe proved full access.
   - **Conclusion:** Step 17A verification **failed / remains outstanding**. The test run must be repeated in a new session started with the workspace-write preset (exact procedure in Step 16 / the Step 17A guidance). The paid Atlas re-review remains blocked.
   - **Spend:** **BND 0** additional; cumulative unchanged at **57 requests, BND 0.0495789413**. **No escalation was requested; no sandbox mode was changed by this session.**
-  - **Repo:** three commits are local only (`48a150f`, `5f2a2c6`, `92ece22`); `origin/main` remains `7f6995b`. No push.
+  - **Repo:** all Step 15–17A commits are local only; `origin/main` remains `7f6995b`. No push.
+- **Step 17A root cause (verified 2026-12-01T22:24–22:30+08:00; no code change, no paid call).**
+  - **Installed version:** DeepSeek Harness **0.2.2-rc.3**, profile `web`, server process on port 56281.
+  - **Current session:** `session-8ad37580-4960-49ee-a2a1-80c450e08ec8`, created **20:15:40**, cwd = project. Its session log (5,834 lines) shows:
+    - events 1–3 at creation: `permission/preset=workspace-write`, `sandbox/mode=workspace-write`, `approval/policy=ask`;
+    - event 483 at **20:30:56**: `approval/asked` with reason *“escalate sandbox to danger-full-access: pytest's temp dirs are created with mode 0o700 …”*;
+    - event 484: approval decided; events 487–489: **`preset=danger-full-access`, `mode=danger-full-access`, `policy=never`**.
+    - No later permission events exist. This is the active session and its effective mode is **danger-full-access**.
+  - **New session:** `session-c9e9884f-3fbc-41a1-a97d-d9aa1d80883a`, created **22:24:00.987**, cwd = project, exactly **4 lines** (header + permission events, **zero turns**): `workspace-write`, `workspace-write`, `ask`. It exists but was never used. Its log proves `DSH_PERMISSION_MODE=workspace-write` did apply to the new server.
+  - **No settings override:** `$DSH_HOME/cordis.patch.yml` does not exist; the `web` profile patch only sets `welcomeNoticeVersion`. The old session’s danger mode comes from the **session-level escalation event**, which takes precedence over the deployment default on resume.
+  - **Probes at 22:29:47:** writes to `C:\Users\User\...` (home) and **`C:\ProgramData\...`** both **succeeded**, as did the project and `%TEMP%` probes. Home/ProgramData are outside the session workspace and are not permitted temporary roots; `%TEMP%` is allowed by design (the Windows runner gives a private temp, and the file fence allows platform temp).
+  - **ACL backend:** composed config mounts `@deepseek-ai/dsh-sandbox-local`, `@deepseek-ai/dsh-sandbox-policy`, `@deepseek-ai/dsh-pwsh-sandbox` (enabled on win32) and `@deepseek-ai/dsh-fs-sandbox`. The Windows ACL restricted-token rung is the intended backend; it is bypassed entirely in `danger-full-access`, so its enforcement was **not exercised** by these probes. No `SANDBOX_UNAVAILABLE` was observed.
+  - **Classification:** this is a **session-inheritance / wrong-active-session problem**, compounded by an earlier approved `danger-full-access` escalation in that session. It is **not** an incorrect probe path, not an application-settings override, not a `DSH_PERMISSION_MODE` failure, and not a Windows ACL limitation. The probe was a valid outside-workspace write; it ran in the old danger session.
+  - **Official Windows constraints (installed package docs):** Windows ACL enforcement is **partial** — it restricts writes only (reads, network and process visibility are unconfined), hard links alias file objects, additional writable roots apply only to the file tools, and temp authority is a private per-session directory. Full enforcement is not claimed; this does not explain the current all-writable behaviour.
+  - **Remedy (no restart required):** open the **existing blank session `c9e9884f…`** in the Web UI, or create a new session and confirm the agent’s `$env:DSH_SESSION_ID` changes. In that session, repeat the outside-workspace probe (expect denial), then run pytest. The old `8ad37580…` session keeps its danger escalation and must not be used for the gate.
+  - **WSL2/Docker:** WSL has **no installed distribution** and Docker is **not installed**. A WSL2 distribution (project cloned into its ext4 filesystem) or Docker would give a stronger Linux bwrap/Landlock boundary, but is unnecessary unless the Windows ACL backend proves unusable; it is not the cause here.
+  - **Spend:** BND 0. No paid Nexus API request, no application change, no push.
 
 ## In progress
 
-- Nothing mid-change. Phase 2 acceptance is **not approved**: local deliverables and 186 tests pass, but the session used for the latest run was `danger-full-access` (probe write outside the workspace succeeded), so `workspace-write` remains unverified; the upgraded files also still need a live Atlas `pass`. No additional spend occurred.
+- Nothing mid-change. Phase 2 acceptance is **not approved**: local deliverables and 186 tests pass, but the latest run executed in the old `8ad37580…` session, whose approved escalation left it at `danger-full-access`. The blank `c9e9884f…` session is already `workspace-write` and must be used for the probe/pytest; the upgraded files also still need a live Atlas `pass`. No additional spend occurred.
 
 ## Next — after the Founder's Phase 2 decision
 
@@ -509,9 +525,9 @@ Test ledgers total **BND 0.0488315562**; production ledger **BND 0.0007473851** 
 | One live orchestration test succeeds | ❌ | no live deliverable set has yet received an Atlas `pass` |
 | Actual token usage and cost are recorded | ✅ | ledgers for Steps 9–15; repair-aware and failed-call accounting tested |
 | Security limitations are disclosed | ✅ | Known issues / risks |
-| `workspace-write` sandbox verification | ❌ attempted, not achieved | Step 17A probe write outside the workspace **succeeded** in a `danger-full-access` session; pytest 186 passed but is not sandbox evidence |
+| `workspace-write` sandbox verification | ❌ not achieved | Step 17A ran in the old `8ad37580…` session, which carries a 20:30:56 approved escalation to `danger-full-access`; the blank `c9e9884f…` session is already `workspace-write` but unused |
 
-**Phase 2 acceptance status: INCOMPLETE — not approved.** Local engineering is green: canonical artifacts, structured JSON with deterministic Markdown/matrix generation, a consistency gate before paid review, 186 mocked tests, and upgraded files that pass local validation (16/16 coverage, 17 test cases). Two mandatory gates remain: (1) genuine `workspace-write` verification — Step 17A proved the session is still `danger-full-access` (an outside-workspace write succeeded), so the authorised BND 0.005 re-review stays **withheld**; (2) the upgraded files have never had a live Atlas verdict (the last verdict is `fail` on the pre-upgrade formatting). No forced verdict, automatic retry or escalation was made.
+**Phase 2 acceptance status: INCOMPLETE — not approved.** Local engineering is green: canonical artifacts, structured JSON with deterministic Markdown/matrix generation, a consistency gate before paid review, 186 mocked tests, and upgraded files that pass local validation (16/16 coverage, 17 test cases). Two mandatory gates remain: (1) genuine `workspace-write` verification — Step 17A found the test ran in the old `8ad37580…` session, which an approved 20:30:56 escalation left permanently at `danger-full-access`; the already-created blank session `c9e9884f…` is `workspace-write` and must be used, so the authorised BND 0.005 re-review stays **withheld**; (2) the upgraded files have never had a live Atlas verdict (the last verdict is `fail` on the pre-upgrade formatting). No forced verdict, automatic retry or escalation was made.
 
 ### Limitations before vs. after Phase 2 approval
 
